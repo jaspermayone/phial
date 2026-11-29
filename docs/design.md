@@ -452,13 +452,30 @@ The server also serves a browser UI at `/`, for a person to read and tend the me
   for a token and parks it behind one of phial's codes; `/oauth/token` hands that token over once
   the client proves the PKCE verifier it committed to, and proxies `refresh_token` upstream.
 
+  **Consent is the load-bearing part.** Proxying hides the downstream client from the upstream, so
+  the upstream's consent screen can no longer name who is asking: it sees one already-trusted
+  client every time. phial therefore owns the decision. `/oauth/authorize` only records the
+  request and sends the browser to `/oauth/consent`, which needs a UI session and a CSRF token and
+  names the client, its id and its redirect URI. Only an approved request is sent upstream, the
+  approving browser is pinned with a cookie, and `Callback` refuses the sign-in unless the subject
+  the upstream returns is both the subject that approved and allowed by `auth.allowed_users`.
+  Without that, open registration would be an account-takeover path: register a client pointing at
+  your own address, send the user one link, and take the tokens their sign-in produces.
+
+  A first-party client, meaning `auth.client_id` and the ids in `auth.accepted_audiences`, is
+  seeded at startup and treated as configured rather than self-registered: it skips consent, may
+  use a loopback redirect URI it never registered, and may use the device grant. That is what
+  keeps a pasted client id and `phial-client`'s device login working once phial, not the upstream,
+  is the authorization server a client discovers. A self-registered client gets none of the three.
+
   The proxy issues no tokens of its own, so the introspection and audience checks above do not
   change. What it adds, it adds under its own rules: PKCE S256 is required, not optional; a code
   is single use, lives two minutes and is stored only as a hash; a client secret is stored only as
-  a hash; redirect URIs match exactly, and must be `https` or loopback `http`; and an error is
-  only redirected once the client and its redirect URI are known, never before. Clients and codes
-  live in `<data_dir>/oauth.db`, apart from any tenant's store, because a client belongs to the
-  server and not to a user.
+  a hash; a refresh token is bound by hash to the client that received it, so no other client can
+  spend one it found; redirect URIs match exactly; and an error is only redirected once the client
+  and its redirect URI are known, never before. Clients, approvals and codes live in
+  `<data_dir>/oauth.db`, apart from any tenant's store, because a client belongs to the server and
+  not to a user.
 - One SQLite file per identity and per pool. A view only opens the stores its identity may read.
 - No secret values in phials. The client redacts before upload, and the extractor drops lines that
   match secret patterns.

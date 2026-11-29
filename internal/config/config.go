@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,7 +65,10 @@ type Auth struct {
 	// registration, such as Authentik; a hosted MCP client cannot sign in at
 	// all without it. It needs <public_url>/oauth/callback registered as a
 	// redirect URI on phial's own client, and client_id in
-	// accepted_audiences. See internal/oauthproxy and docs/oauth.md.
+	// accepted_audiences. See internal/oauthproxy and the README.
+	//
+	// A self-registered client reaches the provider only after the user
+	// approves it by name on phial's consent page.
 	//
 	// It is off by default: turning it on changes the discovery documents
 	// that existing clients read, so an upgrade must not switch it silently.
@@ -200,8 +204,16 @@ func load(path string, getenv func(string) string) (*Config, error) {
 			*dst = splitList(v)
 		}
 	}
+	// A value that does not parse is an error, not a quiet false: an
+	// unreadable PHIAL_PROXY_REGISTRATION would otherwise override a
+	// proxy_registration = true in the file and turn the proxy off without
+	// saying so.
 	if v := getenv("PHIAL_PROXY_REGISTRATION"); v != "" {
-		c.Auth.ProxyRegistration = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("PHIAL_PROXY_REGISTRATION: %q is not true or false", v)
+		}
+		c.Auth.ProxyRegistration = b
 	}
 
 	if c.Addr == "" {

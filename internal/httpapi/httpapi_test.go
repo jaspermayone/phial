@@ -343,6 +343,7 @@ func TestProxyDiscoveryChain(t *testing.T) {
 	var asm struct {
 		Issuer       string   `json:"issuer"`
 		Registration string   `json:"registration_endpoint"`
+		Device       string   `json:"device_authorization_endpoint"`
 		PKCE         []string `json:"code_challenge_methods_supported"`
 	}
 	getJSON(t, prm.Servers[0]+auth.PathAuthServer, &asm)
@@ -354,6 +355,13 @@ func TestProxyDiscoveryChain(t *testing.T) {
 	}
 	if len(asm.PKCE) != 1 || asm.PKCE[0] != "S256" {
 		t.Errorf("code_challenge_methods_supported = %v, want [S256]", asm.PKCE)
+	}
+	// phial-client's login reads this same document and then needs the
+	// device grant. Without it, discovery "succeeds" and the login fails
+	// with "the authorization server does not offer the device grant", so a
+	// fresh machine could not sign in at all.
+	if asm.Device != srv.URL+oauthproxy.PathDevice {
+		t.Fatalf("device_authorization_endpoint = %q, want %q", asm.Device, srv.URL+oauthproxy.PathDevice)
 	}
 
 	// 4. Registration must actually work, which is where Executor stopped.
@@ -392,5 +400,96 @@ func getJSON(t *testing.T, url string, into any) {
 	}
 	if err := json.NewDecoder(resp.Body).Decode(into); err != nil {
 		t.Fatalf("GET %s: %v", url, err)
+	}
+}
+
+// TestProxyKeepsPastedClientIdsWorking covers the compatibility half: with
+// the proxy on, a client configured with a pasted upstream client id now
+// reaches phial's /oauth/authorize instead of the upstream's. phial seeds
+// those ids as first-party, so they keep working instead of getting "this
+// client is not registered".
+func TestProxyKeepsPastedClientIdsWorking(t *testing.T) {
+	m, err := tenant.New(t.TempDir(), rank.Default(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/.well-known/openid-configuration") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issuer":"http://` + r.Host + `/o/lard/","authorization_endpoint":"http://` + r.Host + `/o/authorize","token_endpoint":"http://` + r.Host + `/o/token","device_authorization_endpoint":"http://` + r.Host + `/o/device"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(up.Close)
+
+	a := auth.New(tok, false)
+	a.Primary = "jsp"
+	oa := &auth.OAuth{
+		Issuer: up.URL + "/o/lard", IntrospectionURL: up.URL + "/o/introspect",
+		ClientID: "lard", ClientSecret: "s", Allowed: m.Allowed, HTTP: up.Client(),
+	}
+	pdb, err := oauthproxy.Open(filepath.Join(t.TempDir(), "oauth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pdb.Close() })
+	// serve() seeds auth.client_id plus auth.accepted_audiences.
+	if err := pdb.SeedFirstParty(context.Background(), []string{"lard", "phial-clients"}); err != nil {
+		t.Fatal(err)
+	}
+	proxy := &oauthproxy.Proxy{
+		DB: pdb, HTTP: up.Client(), Permit: m.Allowed,
+		Subject: func(context.Context, string) (string, error) { return "jsp", nil },
+		Resolve: func(ctx context.Context) (oauthproxy.Upstream, error) {
+			e, err := oa.Endpoints(ctx)
+			if err != nil {
+				return oauthproxy.Upstream{}, err
+			}
+			return oauthproxy.Upstream{Authorization: e.Authorization, Token: e.Token, Device: e.Device, ClientID: "lard"}, nil
+		},
+	}
+	h, err := New(Options{Manager: m, Auth: a, OAuth: oa, Mode: "oauth", Primary: "jsp", UILogin: "token", Proxy: proxy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	oa.PublicURL, oa.ProxyIssuer, proxy.PublicURL = srv.URL, srv.URL, srv.URL
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// A pasted id with a loopback redirect it never registered is accepted
+	// and sent to the consent page, not refused.
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {"phial-clients"},
+		"redirect_uri": {"http://127.0.0.1:51789/callback"}, "state": {"s"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+		"code_challenge_method": {"S256"},
+	}
+	resp, err := noFollow.Get(srv.URL + oauthproxy.PathAuthorize + "?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("authorize for a pasted client id = %d, body %s", resp.StatusCode, body)
+	}
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, oauthproxy.PathConsent) {
+		t.Errorf("authorize sent the browser to %q, want the consent page", loc)
+	}
+
+	// An unknown id still gets a plain refusal.
+	q.Set("client_id", "never-configured")
+	resp2, err := noFollow.Get(srv.URL + oauthproxy.PathAuthorize + "?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Errorf("authorize for an unknown client = %d, want 400", resp2.StatusCode)
 	}
 }

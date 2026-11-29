@@ -158,10 +158,23 @@ func serve(ctx context.Context) error {
 		// upstream, because only phial's metadata has a registration
 		// endpoint.
 		oa.ProxyIssuer = cfg.PublicURL
+		// The operator's own upstream client ids keep working as they did:
+		// a client configured with a pasted id now reaches phial's
+		// /oauth/authorize instead of the upstream's, so phial has to know
+		// those ids or every such client would get "not registered". They
+		// are first-party, so they skip the consent page and may use the
+		// device grant that phial-client signs in with.
+		firstParty := append([]string{cfg.Auth.ClientID}, cfg.Auth.AcceptedAudiences...)
+		if err := pdb.SeedFirstParty(context.Background(), firstParty); err != nil {
+			return err
+		}
 		proxy = &oauthproxy.Proxy{
 			PublicURL: cfg.PublicURL,
 			DB:        pdb,
 			Scopes:    cfg.Auth.RequiredScopes,
+			Permit:    m.Allowed,
+			Secure:    cfg.SecureCookies(),
+			Subject:   oa.SubjectOf,
 			Resolve: func(ctx context.Context) (oauthproxy.Upstream, error) {
 				e, err := oa.Endpoints(ctx)
 				if err != nil {
@@ -170,13 +183,16 @@ func serve(ctx context.Context) error {
 				return oauthproxy.Upstream{
 					Authorization: e.Authorization,
 					Token:         e.Token,
+					Device:        e.Device,
 					ClientID:      cfg.Auth.ClientID,
 					ClientSecret:  cfg.Auth.ClientSecret,
 					Scopes:        upstreamScopes(cfg.Auth.RequiredScopes),
 				}, nil
 			},
 		}
-		slog.Info("oauth registration proxy on", "callback", strings.TrimRight(cfg.PublicURL, "/")+oauthproxy.PathCallback)
+		slog.Info("oauth registration proxy on",
+			"callback", strings.TrimRight(cfg.PublicURL, "/")+oauthproxy.PathCallback,
+			"first_party", firstParty)
 	}
 	h, err := httpapi.New(httpapi.Options{Manager: m, Auth: a, OAuth: oa, Mode: cfg.Auth.Mode, Primary: cfg.PrimaryUser, UILogin: cfg.Auth.UILogin, Proxy: proxy})
 	if err != nil {

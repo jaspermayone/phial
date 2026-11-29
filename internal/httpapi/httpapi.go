@@ -34,7 +34,7 @@ type Options struct {
 
 // New builds the root handler.
 func New(o Options) (http.Handler, error) {
-	ui, err := web.New(web.Options{Manager: o.Manager, Auth: o.Auth, OAuth: o.OAuth, Primary: o.Primary, UILogin: o.UILogin})
+	ui, err := web.New(web.Options{Manager: o.Manager, Auth: o.Auth, OAuth: o.OAuth, Primary: o.Primary, UILogin: o.UILogin, Proxy: o.Proxy})
 	if err != nil {
 		return nil, err
 	}
@@ -78,6 +78,9 @@ func New(o Options) (http.Handler, error) {
 			mux.HandleFunc("GET "+oauthproxy.PathAuthorize, o.Proxy.Authorize)
 			mux.HandleFunc("GET "+oauthproxy.PathCallback, o.Proxy.Callback)
 			mux.HandleFunc("POST "+oauthproxy.PathToken, o.Proxy.Token)
+			mux.HandleFunc("POST "+oauthproxy.PathDevice, o.Proxy.Device)
+			// PathConsent is not registered here: it falls through to the UI,
+			// which owns the session, the CSRF token and the templates.
 		} else {
 			mux.HandleFunc("GET "+auth.PathAuthServer, o.OAuth.AuthServerMetadata)
 		}

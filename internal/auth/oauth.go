@@ -56,6 +56,9 @@ type OAuth struct {
 	mu    sync.Mutex
 	cache map[string]cacheEntry
 	disco *discovery
+	// discoFailed holds off repeat discovery after a failure, so the open
+	// metadata endpoint cannot amplify requests to a downed provider.
+	discoFailed time.Time
 }
 
 // Identity is who a request turned out to be.
@@ -165,6 +168,7 @@ type Endpoints struct {
 	Issuer        string
 	Authorization string
 	Token         string
+	Device        string
 }
 
 // Endpoints returns the authorization server's endpoints, running discovery
@@ -174,7 +178,22 @@ func (o *OAuth) Endpoints(ctx context.Context) (Endpoints, error) {
 	if err != nil {
 		return Endpoints{}, err
 	}
-	return Endpoints{Issuer: d.Issuer, Authorization: d.Authorization, Token: d.Token}, nil
+	return Endpoints{Issuer: d.Issuer, Authorization: d.Authorization, Token: d.Token, Device: d.Device}, nil
+}
+
+// SubjectOf returns the subject an access token was issued to, by
+// introspecting it. internal/oauthproxy uses it to check that the user the
+// upstream signed in is the user who approved the client, and that the
+// subject is allowed on this server at all.
+func (o *OAuth) SubjectOf(ctx context.Context, accessToken string) (string, error) {
+	res, ok := o.introspectCached(ctx, accessToken)
+	if !ok {
+		return "", errors.New("the token could not be introspected")
+	}
+	if !res.Active {
+		return "", errors.New("the token is not active")
+	}
+	return res.Subject, nil
 }
 
 // Discover reads the authorization server's OpenID or OAuth metadata.
@@ -442,10 +461,21 @@ func (o *OAuth) AuthServerMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	to := authServerMetadataURL(o.Issuer)
-	if d, err := o.Discover(r.Context()); err == nil && d.url != "" {
-		to = d.url
-	} else if err != nil {
-		slog.Warn("auth: discovery failed, redirecting to the derived metadata URL", "error", err, "url", to)
+	// This endpoint is open, so a failure is cached briefly: without that, a
+	// downed provider turns each unauthenticated request into three outbound
+	// requests and a log line.
+	o.mu.Lock()
+	cooling := o.discoFailed.After(time.Now())
+	o.mu.Unlock()
+	if !cooling {
+		if d, err := o.Discover(r.Context()); err == nil && d.url != "" {
+			to = d.url
+		} else if err != nil {
+			slog.Warn("auth: discovery failed, redirecting to the derived metadata URL", "error", err, "url", to)
+			o.mu.Lock()
+			o.discoFailed = time.Now().Add(30 * time.Second)
+			o.mu.Unlock()
+		}
 	}
 	http.Redirect(w, r, to, http.StatusFound)
 }

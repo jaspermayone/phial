@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Paths the proxy serves, under phial's public URL. PathCallback is the only
@@ -25,18 +26,29 @@ const (
 	PathAuthorize = "/oauth/authorize"
 	PathCallback  = "/oauth/callback"
 	PathToken     = "/oauth/token"
+	PathDevice    = "/oauth/device"
+	// PathConsent is served by the web UI, not here: the consent page needs
+	// a signed-in session, a CSRF token and phial's own templates.
+	PathConsent = "/oauth/consent"
 )
 
-// defaultMaxClients caps the clients table. Registration is open, as RFC
-// 7591 intends, so without a cap anyone who can reach phial could grow the
-// database without bound. A registration on its own grants nothing: the user
-// still has to sign in at the upstream and pass phial's allowed_users check.
+// deviceGrant is RFC 8628's grant type.
+const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
+
+// defaultMaxClients caps self-registered clients. Registration is open, as
+// RFC 7591 intends, so the table needs a ceiling; reaching it evicts the
+// least recently used client rather than refusing the new one for good.
 const defaultMaxClients = 10000
+
+// browserCookie ties an approved request to the browser that approved it, so
+// a state minted in one browser cannot be completed in another.
+const browserCookie = "phial_oauth_browser"
 
 // Upstream is the provider phial proxies to.
 type Upstream struct {
 	Authorization string
 	Token         string
+	Device        string
 	ClientID      string
 	ClientSecret  string
 	// Scopes are asked of the upstream whatever the client asked phial for.
@@ -45,7 +57,7 @@ type Upstream struct {
 	Scopes []string
 }
 
-// Proxy serves the registration, authorization and token endpoints.
+// Proxy serves the registration, authorization, token and device endpoints.
 type Proxy struct {
 	// PublicURL is phial's external URL. It is the issuer in the metadata and
 	// the base of every endpoint the metadata advertises.
@@ -54,13 +66,22 @@ type Proxy struct {
 	// Resolve returns the upstream's endpoints. It is a function because they
 	// come from discovery on first use, not from startup config.
 	Resolve func(context.Context) (Upstream, error)
-	HTTP    *http.Client
+	// Subject reads the subject out of an upstream access token. The proxy
+	// needs it to check that the user who approved the request is the user
+	// the upstream signed in, and that the subject may use phial at all.
+	Subject func(ctx context.Context, accessToken string) (string, error)
+	// Permit reports whether a subject may use phial (auth.allowed_users).
+	// nil means anyone the upstream vouches for.
+	Permit func(subject string) bool
+	HTTP   *http.Client
 	// Now is the clock. Tests replace it.
 	Now func() time.Time
-	// MaxClients caps the clients table. Zero means defaultMaxClients.
+	// MaxClients caps self-registered clients. Zero means defaultMaxClients.
 	MaxClients int
 	// Scopes is what the metadata offers clients.
 	Scopes []string
+	// Secure marks the browser cookie Secure. It follows public_url.
+	Secure bool
 }
 
 func (p *Proxy) now() time.Time {
@@ -91,14 +112,18 @@ func (p *Proxy) Metadata(w http.ResponseWriter, r *http.Request) {
 		scopes = []string{"openid", "profile"}
 	}
 	doc := map[string]any{
-		"issuer":                                p.base(),
-		"authorization_endpoint":                p.base() + PathAuthorize,
-		"token_endpoint":                        p.base() + PathToken,
-		"registration_endpoint":                 p.base() + PathRegister,
+		"issuer":                 p.base(),
+		"authorization_endpoint": p.base() + PathAuthorize,
+		"token_endpoint":         p.base() + PathToken,
+		"registration_endpoint":  p.base() + PathRegister,
+		// phial-client signs in with the device grant, so the proxy has to
+		// offer it or a fresh machine cannot log in at all once phial is the
+		// authorization server a client discovers.
+		"device_authorization_endpoint":         p.base() + PathDevice,
 		"scopes_supported":                      scopes,
 		"response_types_supported":              []string{"code"},
 		"response_modes_supported":              []string{"query"},
-		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token", deviceGrant},
 		"token_endpoint_auth_methods_supported": []string{AuthBasic, AuthPost, AuthNone},
 		// PKCE is required, not merely supported: the proxy refuses an
 		// authorization request without an S256 challenge.
@@ -126,6 +151,11 @@ const maxRedirectURIs = 8
 
 // Register handles POST /oauth/register: it stores a client and returns
 // credentials for it.
+//
+// Registration is open and grants nothing on its own. A registered client
+// reaches the upstream only after the user approves it by name on the
+// consent page, so a client an attacker registers is inert until someone
+// knowingly approves it.
 func (p *Proxy) Register(w http.ResponseWriter, r *http.Request) {
 	var req registrationRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
@@ -170,16 +200,9 @@ func (p *Proxy) Register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	max := p.MaxClients
-	if max == 0 {
-		max = defaultMaxClients
-	}
-	if n, err := p.DB.CountClients(r.Context()); err != nil {
+	if err := p.makeRoom(r.Context()); err != nil {
+		slog.Error("oauthproxy: making room for a client failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "server_error", "the client could not be stored")
-		return
-	} else if n >= max {
-		slog.Warn("oauthproxy: client registration refused, table is full", "clients", n, "max", max)
-		writeError(w, http.StatusServiceUnavailable, "server_error", "too many registered clients")
 		return
 	}
 
@@ -232,6 +255,49 @@ func (p *Proxy) Register(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(out)
 }
 
+// makeRoom keeps the clients table under its cap. It first drops clients
+// that registered and never signed anyone in, and only then evicts the
+// least recently used, so a burst of registrations cannot lock the endpoint
+// shut for good.
+func (p *Proxy) makeRoom(ctx context.Context) error {
+	max := p.MaxClients
+	if max == 0 {
+		max = defaultMaxClients
+	}
+	n, err := p.DB.CountClients(ctx)
+	if err != nil {
+		return err
+	}
+	if n < max {
+		return nil
+	}
+	if dropped, err := p.DB.EvictIdleClients(ctx); err != nil {
+		return err
+	} else if dropped > 0 {
+		slog.Info("oauthproxy: dropped idle client registrations", "count", dropped)
+		if n-int(dropped) < max {
+			return nil
+		}
+	}
+	for {
+		n, err = p.DB.CountClients(ctx)
+		if err != nil {
+			return err
+		}
+		if n < max {
+			return nil
+		}
+		id, err := p.DB.EvictOldestClient(ctx)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			return nil // nothing left to evict
+		}
+		slog.Warn("oauthproxy: evicted the least recently used client to make room", "client", id)
+	}
+}
+
 // checkRedirectURI holds a registration to redirect targets that cannot be
 // read by a third party: https anywhere, or http on loopback for a client
 // that runs on the user's own machine.
@@ -246,12 +312,11 @@ func checkRedirectURI(raw string) error {
 	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return fmt.Errorf("redirect_uri %q must have no fragment", raw)
 	}
-	host := u.Hostname()
 	switch u.Scheme {
 	case "https":
 		return nil
 	case "http":
-		if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+		if isLoopbackURI(raw) {
 			return nil
 		}
 		return fmt.Errorf("redirect_uri %q may only use http on loopback", raw)
@@ -260,17 +325,47 @@ func checkRedirectURI(raw string) error {
 	}
 }
 
-func trimTo(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+func isLoopbackURI(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
 	}
-	return s
+	switch u.Hostname() {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	}
+	return false
+}
+
+// trimTo cuts s to at most n bytes without splitting a rune, so a long
+// client_name in any script stays valid UTF-8.
+func trimTo(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // ---- authorization ----
 
+// ConsentRequest is what the consent page shows the user.
+type ConsentRequest struct {
+	ID           string
+	ClientID     string
+	ClientName   string
+	RedirectURI  string
+	FirstParty   bool
+	Scope        string
+	Registered   time.Time
+	SelfRegister bool
+}
+
 // Authorize handles GET /oauth/authorize. It checks the client and its
-// redirect URI, remembers the request, and sends the user to the upstream.
+// redirect URI, stores the request, and sends the browser to phial's consent
+// page. Nothing reaches the upstream until the user approves.
 func (p *Proxy) Authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	clientID := q.Get("client_id")
@@ -303,7 +398,7 @@ func (p *Proxy) Authorize(w http.ResponseWriter, r *http.Request) {
 	}
 
 	state := q.Get("state")
-	// From here the client is known and its redirect URI is registered, so
+	// From here the client is known and its redirect URI is allowed, so
 	// errors go back to the client the way the spec wants.
 	if rt := q.Get("response_type"); rt != "code" {
 		p.redirectError(w, r, redirectURI, state, "unsupported_response_type", "only response_type=code is supported")
@@ -319,34 +414,94 @@ func (p *Proxy) Authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	up, err := p.Resolve(r.Context())
-	if err != nil {
-		slog.Error("oauthproxy: upstream discovery failed", "error", err)
-		p.redirectError(w, r, redirectURI, state, "temporarily_unavailable", "the upstream provider could not be reached")
-		return
-	}
-	if up.Authorization == "" {
-		p.redirectError(w, r, redirectURI, state, "temporarily_unavailable", "the upstream provider has no authorization endpoint")
-		return
-	}
-
-	// phial runs its own PKCE exchange with the upstream, separate from the
-	// client's. The client's challenge is kept for /oauth/token to check.
-	pend := Pending{
-		State:       randomString(24),
+	id, err := p.DB.PutRequest(r.Context(), Pending{
 		ClientID:    c.ID,
 		RedirectURI: redirectURI,
 		ClientState: state,
 		Challenge:   challenge,
 		Scope:       q.Get("scope"),
-		Verifier:    randomString(32),
-	}
-	if err := p.DB.PutPending(r.Context(), pend); err != nil {
-		slog.Error("oauthproxy: storing an authorization failed", "error", err)
+		// phial runs its own PKCE exchange with the upstream, separate from
+		// the client's. The client's challenge is kept for /oauth/token.
+		Verifier: randomString(32),
+	})
+	if err != nil {
+		slog.Error("oauthproxy: storing an authorization request failed", "error", err)
 		p.redirectError(w, r, redirectURI, state, "server_error", "the request could not be stored")
 		return
 	}
+	http.Redirect(w, r, PathConsent+"?rq="+url.QueryEscape(id), http.StatusFound)
+}
 
+// ConsentRequestFor reads a waiting request for the consent page.
+func (p *Proxy) ConsentRequestFor(ctx context.Context, id string) (ConsentRequest, error) {
+	req, err := p.DB.Request(ctx, id)
+	if err != nil {
+		return ConsentRequest{}, err
+	}
+	c, err := p.DB.Client(ctx, req.ClientID)
+	if err != nil {
+		return ConsentRequest{}, err
+	}
+	name := c.Name
+	if name == "" {
+		name = c.ID
+	}
+	return ConsentRequest{
+		ID: req.ID, ClientID: c.ID, ClientName: name, RedirectURI: req.RedirectURI,
+		FirstParty: c.FirstParty, Scope: req.Scope, Registered: c.Created,
+		SelfRegister: !c.FirstParty,
+	}, nil
+}
+
+// AlreadyApproved reports whether subject approved this request's client
+// before, so the consent page can be skipped on later sign-ins.
+func (p *Proxy) AlreadyApproved(ctx context.Context, id, subject string) (bool, error) {
+	req, err := p.DB.Request(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	c, err := p.DB.Client(ctx, req.ClientID)
+	if err != nil {
+		return false, err
+	}
+	// The operator's own clients need no consent: they were configured, not
+	// self-registered, so there is no unknown party to name.
+	if c.FirstParty {
+		return true, nil
+	}
+	return p.DB.Approved(ctx, subject, req.ClientID)
+}
+
+// Approve records the user's consent and returns the upstream URL to send
+// the browser to. remember keeps the approval for later sign-ins.
+func (p *Proxy) Approve(w http.ResponseWriter, r *http.Request, id, subject string, remember bool) (string, error) {
+	if subject == "" {
+		return "", errors.New("no signed-in subject to approve as")
+	}
+	if p.Permit != nil && !p.Permit(subject) {
+		return "", errors.New("this user is not allowed on this server")
+	}
+	req, err := p.DB.Request(r.Context(), id)
+	if err != nil {
+		return "", err
+	}
+	up, err := p.Resolve(r.Context())
+	if err != nil {
+		return "", err
+	}
+	if up.Authorization == "" {
+		return "", errors.New("the upstream provider has no authorization endpoint")
+	}
+	browser := p.setBrowserCookie(w, r)
+	state, err := p.DB.Approve(r.Context(), id, subject, browser)
+	if err != nil {
+		return "", err
+	}
+	if remember {
+		if err := p.DB.RecordApproval(r.Context(), subject, req.ClientID); err != nil {
+			slog.Warn("oauthproxy: recording an approval failed", "error", err)
+		}
+	}
 	scopes := up.Scopes
 	if len(scopes) == 0 {
 		scopes = []string{"openid", "profile", "offline_access"}
@@ -356,16 +511,52 @@ func (p *Proxy) Authorize(w http.ResponseWriter, r *http.Request) {
 		"client_id":             {up.ClientID},
 		"redirect_uri":          {p.base() + PathCallback},
 		"scope":                 {strings.Join(scopes, " ")},
-		"state":                 {pend.State},
-		"code_challenge":        {challengeFor(pend.Verifier)},
+		"state":                 {state},
+		"code_challenge":        {challengeFor(req.Verifier)},
 		"code_challenge_method": {"S256"},
 	}
-	http.Redirect(w, r, up.Authorization+"?"+out.Encode(), http.StatusFound)
+	slog.Info("oauthproxy: authorization approved", "client", req.ClientID, "subject", subject, "remembered", remember)
+	return up.Authorization + "?" + out.Encode(), nil
+}
+
+// Deny drops the request and returns the client's redirect URI carrying
+// access_denied, or "" when there is nowhere safe to send the user.
+func (p *Proxy) Deny(ctx context.Context, id string) string {
+	req, err := p.DB.Request(ctx, id)
+	if err != nil {
+		return ""
+	}
+	_ = p.DB.DeleteRequest(ctx, id)
+	q := url.Values{"error": {"access_denied"}, "error_description": {"the user refused this client"}}
+	if req.ClientState != "" {
+		q.Set("state", req.ClientState)
+	}
+	to, err := addQuery(req.RedirectURI, q)
+	if err != nil {
+		return ""
+	}
+	return to
+}
+
+// setBrowserCookie gives the browser a value the callback can check, so an
+// authorization approved in one browser cannot be completed in another. It
+// reuses the cookie when one is already there.
+func (p *Proxy) setBrowserCookie(w http.ResponseWriter, r *http.Request) string {
+	if c, err := r.Cookie(browserCookie); err == nil && len(c.Value) >= 16 {
+		return hashSecret(c.Value)
+	}
+	v := randomString(24)
+	http.SetCookie(w, &http.Cookie{
+		Name: browserCookie, Value: v, Path: "/", MaxAge: int(requestTTL.Seconds()),
+		HttpOnly: true, Secure: p.Secure, SameSite: http.SameSiteLaxMode,
+	})
+	return hashSecret(v)
 }
 
 // Callback handles GET /oauth/callback: the upstream's redirect. It trades
-// the upstream code for a token, parks the token behind one of phial's own
-// codes, and sends the user back to the client.
+// the upstream code for a token, checks that the signed-in subject is the
+// one who approved and may use phial, parks the token behind one of phial's
+// own codes, and sends the user back to the client.
 func (p *Proxy) Callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	pend, err := p.DB.TakePending(r.Context(), q.Get("state"))
@@ -374,6 +565,15 @@ func (p *Proxy) Callback(w http.ResponseWriter, r *http.Request) {
 		// cannot be reported to the client.
 		badRequest(w, "This sign-in is unknown or has expired. Start again.")
 		return
+	}
+	// The browser that finishes must be the one that approved.
+	if pend.Browser != "" {
+		c, err := r.Cookie(browserCookie)
+		if err != nil || hashSecret(c.Value) != pend.Browser {
+			slog.Warn("oauthproxy: callback from a different browser than the approval", "client", pend.ClientID)
+			badRequest(w, "This sign-in was approved in a different browser. Start again.")
+			return
+		}
 	}
 	if e := q.Get("error"); e != "" {
 		slog.Info("oauthproxy: upstream refused the sign-in", "error", e, "client", pend.ClientID)
@@ -408,9 +608,20 @@ func (p *Proxy) Callback(w http.ResponseWriter, r *http.Request) {
 		p.redirectError(w, r, pend.RedirectURI, pend.ClientState, "temporarily_unavailable", "the upstream token endpoint could not be reached")
 		return
 	}
-	if status != http.StatusOK || !hasAccessToken(body) {
+	tok := parseToken(body)
+	if status != http.StatusOK || tok.Access == "" {
 		slog.Error("oauthproxy: upstream refused the token exchange", "status", status, "detail", errorOf(body))
 		p.redirectError(w, r, pend.RedirectURI, pend.ClientState, "server_error", "the upstream refused the token exchange")
+		return
+	}
+
+	// The user who signed in upstream must be the user who approved this
+	// client, and must be allowed on this server. Without this check the
+	// proxy would hand a token to any upstream user who registered a client,
+	// bypassing auth.allowed_users.
+	if subject, err := p.checkSubject(r.Context(), tok.Access, pend.Subject); err != nil {
+		slog.Warn("oauthproxy: refusing a sign-in", "error", err, "client", pend.ClientID, "approved_by", pend.Subject, "signed_in", subject)
+		p.redirectError(w, r, pend.RedirectURI, pend.ClientState, "access_denied", err.Error())
 		return
 	}
 
@@ -418,6 +629,7 @@ func (p *Proxy) Callback(w http.ResponseWriter, r *http.Request) {
 		ClientID:    pend.ClientID,
 		RedirectURI: pend.RedirectURI,
 		Challenge:   pend.Challenge,
+		Subject:     pend.Subject,
 		Token:       body,
 	})
 	if err != nil {
@@ -425,7 +637,12 @@ func (p *Proxy) Callback(w http.ResponseWriter, r *http.Request) {
 		p.redirectError(w, r, pend.RedirectURI, pend.ClientState, "server_error", "the code could not be stored")
 		return
 	}
-	to, err := addQuery(pend.RedirectURI, url.Values{"code": {issued}, "state": {pend.ClientState}})
+	extra := url.Values{"code": {issued}}
+	// RFC 6749 section 4.1.2 returns state only when the client sent one.
+	if pend.ClientState != "" {
+		extra.Set("state", pend.ClientState)
+	}
+	to, err := addQuery(pend.RedirectURI, extra)
 	if err != nil {
 		badRequest(w, "The client's redirect_uri cannot be built.")
 		return
@@ -433,10 +650,68 @@ func (p *Proxy) Callback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, to, http.StatusFound)
 }
 
+// checkSubject reads the token's subject and holds it to the approval and to
+// auth.allowed_users.
+func (p *Proxy) checkSubject(ctx context.Context, accessToken, approvedBy string) (string, error) {
+	if p.Subject == nil {
+		return "", errors.New("the server cannot check who signed in")
+	}
+	subject, err := p.Subject(ctx, accessToken)
+	if err != nil || subject == "" {
+		return subject, errors.New("the new token could not be checked")
+	}
+	if approvedBy != "" && subject != approvedBy {
+		return subject, errors.New("a different user signed in than the one who approved this client")
+	}
+	if p.Permit != nil && !p.Permit(subject) {
+		return subject, errors.New("this user is not allowed on this server")
+	}
+	return subject, nil
+}
+
+// ---- the device grant ----
+
+// Device handles POST /oauth/device by proxying RFC 8628's device
+// authorization request upstream.
+//
+// Only a first-party client may use it. A device flow has no redirect URI
+// and its approval happens at the upstream, where every proxied client looks
+// like phial's own, so there is no point at which phial could name a
+// self-registered client to the user. Refusing them keeps the consent
+// guarantee intact.
+func (p *Proxy) Device(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "the form could not be read")
+		return
+	}
+	c, code, desc := p.authClient(r)
+	if c == nil {
+		writeError(w, http.StatusUnauthorized, code, desc)
+		return
+	}
+	if !c.FirstParty {
+		writeError(w, http.StatusBadRequest, "unauthorized_client",
+			"the device grant is only for the server's own clients; use the authorization code flow")
+		return
+	}
+	up, err := p.Resolve(r.Context())
+	if err != nil || up.Device == "" {
+		slog.Warn("oauthproxy: no upstream device endpoint", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "the upstream provider offers no device grant")
+		return
+	}
+	// A first-party client keeps its own upstream identity, so the token
+	// comes back with its own audience, exactly as before the proxy existed.
+	form := url.Values{"client_id": {c.ID}}
+	if s := r.PostFormValue("scope"); s != "" {
+		form.Set("scope", s)
+	}
+	p.forward(w, r, up.Device, form)
+}
+
 // ---- the token endpoint ----
 
-// Token handles POST /oauth/token for the authorization_code and
-// refresh_token grants.
+// Token handles POST /oauth/token.
 func (p *Proxy) Token(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "the form could not be read")
@@ -461,18 +736,21 @@ func (p *Proxy) Token(w http.ResponseWriter, r *http.Request) {
 		p.grantCode(w, r, c)
 	case "refresh_token":
 		p.grantRefresh(w, r, c)
+	case deviceGrant:
+		p.grantDevice(w, r, c)
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported_grant_type",
-			"only authorization_code and refresh_token are supported")
+			"only authorization_code, refresh_token and the device grant are supported")
 	}
 }
 
 // authClient authenticates the client on a token request. It returns the
 // client, or nil with an OAuth error code and description.
+//
+// RFC 6749 section 2.3.1 form-encodes each half of a Basic credential before
+// base64. phial issues ids and secrets in base64url, which form-encoding
+// leaves untouched, so the header is read as sent.
 func (p *Proxy) authClient(r *http.Request) (*Client, string, string) {
-	// RFC 6749 section 2.3.1 form-encodes each half of a Basic credential
-	// before base64. phial issues ids and secrets in base64url, which
-	// form-encoding leaves untouched, so the header is read as sent.
 	id, secret, haveBasic := r.BasicAuth()
 	if !haveBasic {
 		id = r.PostFormValue("client_id")
@@ -488,6 +766,12 @@ func (p *Proxy) authClient(r *http.Request) (*Client, string, string) {
 	if err != nil {
 		slog.Error("oauthproxy: reading a client failed", "error", err)
 		return nil, "server_error", "the client could not be read"
+	}
+	// A first-party client is the operator's own and authenticates upstream,
+	// not here: phial holds no secret for it and the upstream rejects a
+	// wrong one.
+	if c.FirstParty {
+		return c, "", ""
 	}
 	if c.Public() {
 		// A public client proves itself with PKCE, not a secret. One that
@@ -520,9 +804,14 @@ func (p *Proxy) grantCode(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeError(w, http.StatusBadRequest, "invalid_grant", "the code was not issued to this client")
 		return
 	}
-	// RFC 6749 section 4.1.3: when redirect_uri was in the authorization
-	// request it must be repeated here, and match.
-	if got := r.PostFormValue("redirect_uri"); got != "" && got != stored.RedirectURI {
+	// RFC 6749 section 4.1.3: redirect_uri was in the authorization request,
+	// which the proxy always records, so it must be repeated and match.
+	got := r.PostFormValue("redirect_uri")
+	if got == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is required")
+		return
+	}
+	if got != stored.RedirectURI {
 		writeError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri does not match the authorization request")
 		return
 	}
@@ -535,13 +824,34 @@ func (p *Proxy) grantCode(w http.ResponseWriter, r *http.Request, c *Client) {
 		writeError(w, http.StatusBadRequest, "invalid_grant", "code_verifier does not match code_challenge")
 		return
 	}
-	writeToken(w, adjustExpiry(stored.Token, p.now().Sub(stored.Issued)))
+	body := adjustExpiry(stored.Token, p.now().Sub(stored.Issued))
+	// Tie the refresh token to this client, so no other client can spend it.
+	if rt := parseToken(body).Refresh; rt != "" {
+		if err := p.DB.BindRefresh(r.Context(), rt, c.ID); err != nil {
+			slog.Warn("oauthproxy: binding a refresh token failed", "error", err, "client", c.ID)
+		}
+	}
+	writeToken(w, body)
 }
 
 func (p *Proxy) grantRefresh(w http.ResponseWriter, r *http.Request, c *Client) {
 	token := r.PostFormValue("refresh_token")
 	if token == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "refresh_token is missing")
+		return
+	}
+	// A refresh token is only spendable by the client it was issued to. The
+	// upstream cannot tell these clients apart, because they all arrive as
+	// phial's own, so phial has to keep the binding itself.
+	owner, err := p.DB.RefreshOwner(r.Context(), token)
+	if err != nil {
+		slog.Error("oauthproxy: reading a refresh binding failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "the refresh token could not be checked")
+		return
+	}
+	if owner != c.ID {
+		slog.Warn("oauthproxy: refresh token presented by another client", "client", c.ID, "owner", owner)
+		writeError(w, http.StatusBadRequest, "invalid_grant", "this refresh token was not issued to this client")
 		return
 	}
 	up, err := p.Resolve(r.Context())
@@ -551,13 +861,9 @@ func (p *Proxy) grantRefresh(w http.ResponseWriter, r *http.Request, c *Client) 
 		return
 	}
 	// The refresh token belongs to phial's own upstream client, so phial's
-	// credentials refresh it. The client is already authenticated above.
-	//
-	// The token is not bound to the client that received it: any registered
-	// client could present it. Binding it would mean storing refresh tokens,
-	// which trades a stolen-token path phial does not control for a store of
-	// durable secrets that it would. The token is the credential either way,
-	// and the upstream decides when it dies.
+	// credentials refresh it. The scope the client asks for is not forwarded:
+	// phial fixes the upstream scope set, and passing a client's scope on
+	// would let it ask the upstream for more than phial requested.
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {token},
@@ -565,9 +871,6 @@ func (p *Proxy) grantRefresh(w http.ResponseWriter, r *http.Request, c *Client) 
 	}
 	if up.ClientSecret != "" {
 		form.Set("client_secret", up.ClientSecret)
-	}
-	if s := r.PostFormValue("scope"); s != "" {
-		form.Set("scope", s)
 	}
 	body, status, err := p.postForm(r.Context(), up.Token, form)
 	if err != nil {
@@ -585,14 +888,62 @@ func (p *Proxy) grantRefresh(w http.ResponseWriter, r *http.Request, c *Client) 
 		_, _ = w.Write(body)
 		return
 	}
+	// Carry the binding over when the upstream rotates the token.
+	if next := parseToken(body).Refresh; next != "" && next != token {
+		if err := p.DB.BindRefresh(r.Context(), next, c.ID); err != nil {
+			slog.Warn("oauthproxy: re-binding a rotated refresh token failed", "error", err, "client", c.ID)
+		}
+		p.DB.DropRefresh(r.Context(), token)
+	}
 	writeToken(w, body)
+}
+
+// grantDevice forwards the device grant upstream for a first-party client.
+func (p *Proxy) grantDevice(w http.ResponseWriter, r *http.Request, c *Client) {
+	if !c.FirstParty {
+		writeError(w, http.StatusBadRequest, "unauthorized_client",
+			"the device grant is only for the server's own clients")
+		return
+	}
+	code := r.PostFormValue("device_code")
+	if code == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "device_code is missing")
+		return
+	}
+	up, err := p.Resolve(r.Context())
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "the upstream provider could not be reached")
+		return
+	}
+	form := url.Values{
+		"grant_type":  {deviceGrant},
+		"device_code": {code},
+		"client_id":   {c.ID},
+	}
+	p.forward(w, r, up.Token, form)
+}
+
+// forward posts form upstream and copies the reply back verbatim, status and
+// all. The device grant polls and has its own error codes
+// (authorization_pending, slow_down), which a client has to see unchanged.
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, endpoint string, form url.Values) {
+	body, status, err := p.postForm(r.Context(), endpoint, form)
+	if err != nil {
+		slog.Error("oauthproxy: forwarding upstream failed", "error", err, "endpoint", endpoint)
+		writeError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "the upstream provider could not be reached")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 // ---- helpers ----
 
 func (p *Proxy) postForm(ctx context.Context, endpoint string, form url.Values) ([]byte, int, error) {
 	if endpoint == "" {
-		return nil, 0, errors.New("the upstream has no token endpoint")
+		return nil, 0, errors.New("the upstream has no endpoint for this request")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -620,11 +971,15 @@ func challengeFor(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-func hasAccessToken(body []byte) bool {
-	var m struct {
-		AccessToken string `json:"access_token"`
-	}
-	return json.Unmarshal(body, &m) == nil && m.AccessToken != ""
+type tokenFields struct {
+	Access  string `json:"access_token"`
+	Refresh string `json:"refresh_token"`
+}
+
+func parseToken(body []byte) tokenFields {
+	var t tokenFields
+	_ = json.Unmarshal(body, &t)
+	return t
 }
 
 // errorOf pulls the OAuth error out of a failed upstream response, for logs.

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jaspermayone/phial/internal/auth"
+	"github.com/jaspermayone/phial/internal/oauthproxy"
 	"github.com/jaspermayone/phial/internal/render"
 	"github.com/jaspermayone/phial/internal/store"
 	"github.com/jaspermayone/phial/internal/tenant"
@@ -37,6 +38,10 @@ type Options struct {
 	OAuth   *auth.OAuth // for ui_login = oauth
 	Primary string      // identity for token sign-ins
 	UILogin string      // token | oauth
+	// Proxy serves the OAuth registration proxy, nil unless it is on. The
+	// consent page lives here rather than in that package because it needs a
+	// signed-in session, a CSRF token and these templates.
+	Proxy *oauthproxy.Proxy
 }
 
 // UI serves the web pages.
@@ -105,6 +110,10 @@ func New(o Options) (*UI, error) {
 	u.mux.HandleFunc("GET /login/oauth", u.loginOAuth)
 	u.mux.HandleFunc("GET /auth/callback", u.callback)
 	u.mux.HandleFunc("POST /logout", u.session(u.logout))
+	if o.Proxy != nil {
+		u.mux.HandleFunc("GET "+oauthproxy.PathConsent, u.session(u.consentPage))
+		u.mux.HandleFunc("POST "+oauthproxy.PathConsent, u.session(u.consent))
+	}
 	u.mux.HandleFunc("GET /{$}", u.session(u.home))
 	u.mux.HandleFunc("GET /search", u.session(u.search))
 	u.mux.HandleFunc("GET /low", u.session(u.low))
@@ -632,4 +641,57 @@ func (u *UI) supersede(w http.ResponseWriter, r *http.Request, s *auth.Session, 
 		return
 	}
 	back(w, r, "/p/"+p.ID, "Superseded. The old text is kept as history.")
+}
+
+// ---- the OAuth consent page ----
+
+// consentPage shows a waiting authorization request so the user can approve
+// the app by name.
+//
+// The proxy makes every client look like phial to the upstream, so the
+// upstream can no longer ask this question: it sees one already-trusted
+// client every time. phial has to ask it here instead. Without this page,
+// anyone could register a client, send the user one link, and collect the
+// user's tokens at their own redirect URI.
+func (u *UI) consentPage(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
+	id := r.URL.Query().Get("rq")
+	req, err := u.o.Proxy.ConsentRequestFor(r.Context(), id)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		u.show(w, r, s, v, "error", page{Title: "Sign-in expired",
+			Error: "This sign-in request is unknown or has expired. Start again from the app."})
+		return
+	}
+	// An app the user already approved, and the server's own clients, go
+	// straight through: there is no unknown party to name.
+	if ok, err := u.o.Proxy.AlreadyApproved(r.Context(), id, s.Subject); err == nil && ok {
+		u.approve(w, r, s, v, id, false)
+		return
+	}
+	u.show(w, r, s, v, "consent", page{Title: "Approve this app?", Data: req})
+}
+
+// consent records the decision. The session's CSRF token is already checked
+// by the session wrapper, so a cross-site POST cannot approve an app.
+func (u *UI) consent(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
+	id := r.PostFormValue("rq")
+	if r.PostFormValue("decision") != "approve" {
+		if to := u.o.Proxy.Deny(r.Context(), id); to != "" {
+			http.Redirect(w, r, to, http.StatusSeeOther)
+			return
+		}
+		u.show(w, r, s, v, "error", page{Title: "Refused", Error: "The app was refused."})
+		return
+	}
+	u.approve(w, r, s, v, id, r.PostFormValue("remember") == "1")
+}
+
+func (u *UI) approve(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View, id string, remember bool) {
+	to, err := u.o.Proxy.Approve(w, r, id, s.Subject, remember)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		u.show(w, r, s, v, "error", page{Title: "Sign-in failed", Error: err.Error()})
+		return
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
 }

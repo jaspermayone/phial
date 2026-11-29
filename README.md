@@ -41,6 +41,26 @@ clients see: it registers each one itself, and runs the code flow against the up
 own single client and one fixed redirect URI. The upstream never learns that more than one client
 exists, and phial mints no tokens of its own, so the bearer check and introspection are unchanged.
 
+**Taking the flow over means taking the consent over with it.** To the upstream every proxied
+sign-in is the same already-trusted client, so the upstream has nothing new to ask about. phial
+therefore asks: a self-registered client reaches the upstream only after you approve it by name on
+phial's own consent page, at `/oauth/consent`. The page shows the client's name, its id and the
+address it sends you back to, and it marks a client that registered itself. You must be signed in
+to phial's UI to approve, and the subject that approved has to be the subject the upstream then
+signs in.
+
+Without that step the open registration endpoint would be an account-takeover path: anyone could
+register a client pointing at their own address, send you one link, and collect your tokens when
+you signed in. Registration on its own now grants nothing, because an unapproved client is inert.
+
+Two kinds of client are treated differently:
+
+- **First-party**, meaning `auth.client_id` and everything in `auth.accepted_audiences`. These are
+  ids you configured, so they skip the consent page, may use a loopback redirect URI they never
+  registered, and may use the device grant that `phial-client` signs in with.
+- **Self-registered**, meaning everything from `/oauth/register`. These need consent, must use a
+  redirect URI they registered exactly, and cannot use the device grant.
+
 To turn it on:
 
 1. Add `<public_url>/oauth/callback` to the redirect URIs of phial's own client on the provider.
@@ -50,9 +70,9 @@ To turn it on:
 3. Set `auth.proxy_registration = true` and restart.
 
 It is off by default. Turning it on changes which authorization server the discovery documents
-name, so an upgrade must not switch it silently. Registered clients live in
-`<data_dir>/oauth.db`. Registration is open, as the RFC intends: a registration on its own grants
-nothing, because the user still has to sign in at the provider and pass `auth.allowed_users`.
+name, so an upgrade must not switch it silently. Clients, approvals and codes live in
+`<data_dir>/oauth.db`. A registration that never signs anyone in is dropped after 30 days, and a
+full table evicts its least recently used client rather than refusing new ones.
 
 ## The client
 
