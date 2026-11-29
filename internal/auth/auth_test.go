@@ -46,7 +46,9 @@ func TestSessionRoundTripAndExpiry(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.StartSession(w, "jsp")
 	c := cookieFrom(w)
-	if c == nil || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode {
+	// Lax, not Strict: see TestSessionCookieIsLax. Strict broke the OAuth
+	// consent page, which is reached from another origin by design.
+	if c == nil || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode {
 		t.Fatalf("cookie = %+v", c)
 	}
 	r := httptest.NewRequest("GET", "/", nil)
@@ -118,5 +120,51 @@ func TestSameOriginBehindAProxy(t *testing.T) {
 	r.Header.Set("Origin", "https://evil.example")
 	if a.SameOrigin(r) {
 		t.Fatal("foreign origin accepted")
+	}
+}
+
+// TestSessionCookieIsLax pins the attribute that broke the OAuth consent page
+// in production. The page is entered from a third party by design: the client
+// sends the browser to /oauth/authorize, which lands on /oauth/consent. Chrome
+// withholds a SameSite=Strict cookie for every request in a redirect chain
+// that began cross-site, so the consent page never saw the session and bounced
+// between itself and /login until the browser gave up with
+// ERR_TOO_MANY_REDIRECTS, even with a valid session already set.
+//
+// Four rounds of review missed it because they read code rather than driving a
+// browser from another origin.
+func TestSessionCookieIsLax(t *testing.T) {
+	a := New("0123456789abcdef0123456789abcdef", true)
+	a.Now = time.Now
+
+	for _, c := range []struct {
+		name string
+		set  func(w http.ResponseWriter)
+	}{
+		{"StartSession", func(w http.ResponseWriter) { a.StartSession(w, "jsp") }},
+		{"EndSession", a.EndSession},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c.set(rec)
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatalf("set %d cookies, want 1", len(cookies))
+			}
+			got := cookies[0]
+			if got.Name != CookieName {
+				t.Errorf("name = %q, want %q", got.Name, CookieName)
+			}
+			if got.SameSite != http.SameSiteLaxMode {
+				t.Errorf("SameSite = %v, want Lax; Strict breaks a consent page reached from another origin", got.SameSite)
+			}
+			// The rest of the hardening has to stay.
+			if !got.HttpOnly {
+				t.Error("HttpOnly is off")
+			}
+			if !got.Secure {
+				t.Error("Secure is off despite secure cookies being enabled")
+			}
+		})
 	}
 }

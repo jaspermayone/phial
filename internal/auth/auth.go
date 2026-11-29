@@ -101,7 +101,18 @@ func (a *Auth) StartSession(w http.ResponseWriter, subject string) {
 		Expires:  time.Unix(exp, 0),
 		HttpOnly: true,
 		Secure:   a.Secure,
-		SameSite: http.SameSiteStrictMode,
+		// Lax, not Strict. The OAuth consent page is entered from a third
+		// party by design: the client sends the browser to /oauth/authorize,
+		// which lands on /oauth/consent. Chrome withholds a Strict cookie for
+		// every request in a redirect chain that began cross-site, so the
+		// consent page never saw the session, bounced to /login, came back
+		// from the provider, and bounced again: ERR_TOO_MANY_REDIRECTS, even
+		// with a valid session already in the jar.
+		//
+		// Lax still withholds the cookie on cross-site POSTs and subresource
+		// requests, and every state-changing route carries a CSRF token and an
+		// Origin check (CheckCSRF), so this costs no CSRF defence.
+		SameSite: http.SameSiteLaxMode,
 	})
 }
 
@@ -109,7 +120,8 @@ func (a *Auth) StartSession(w http.ResponseWriter, subject string) {
 func (a *Auth) EndSession(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name: CookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: a.Secure, SameSite: http.SameSiteStrictMode,
+		// Matches StartSession, so the clear lands on the same cookie.
+		HttpOnly: true, Secure: a.Secure, SameSite: http.SameSiteLaxMode,
 	})
 }
 
