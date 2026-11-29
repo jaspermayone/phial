@@ -196,7 +196,7 @@ func (d *DB) migrate() error {
 	// that, each by a different route.
 	var tables int
 	if err := d.db.QueryRow(
-		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('clients', 'pending', 'codes')`).
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('clients', 'pending', 'codes', 'refresh_bindings')`).
 		Scan(&tables); err != nil {
 		return fmt.Errorf("oauthproxy schema probe: %w", err)
 	}
@@ -410,13 +410,15 @@ func (d *DB) EvictIdleClients(ctx context.Context) (int64, error) {
 	return res.RowsAffected()
 }
 
-// EvictOldestClient drops the least recently useful self-registered client,
-// so a full table refuses no one for good. A client is spared while a sign-in
-// of its own is in flight: a registration flood would otherwise push a real
-// user's client out from under them. In flight means an *approved*
-// authorization or an unredeemed code, not a bare unapproved request:
-// /oauth/authorize needs no authentication, so protecting those would let an
-// attacker make its own registrations unevictable and walk past the cap.
+// EvictOldestClient drops the least recently useful self-registered client
+// that is older than one request lifetime, and reports "" when there is none.
+//
+// The age floor is what protects a sign-in in flight. Sparing only the rows
+// that look busy did not: a user sitting on the consent page with a password
+// and MFA to enter has no approved row yet, and an attacker who fills the
+// table and keeps registering reaches them. Refusing to evict anything young
+// means such a flood blocks new registrations for a while, which is visible,
+// rather than dropping a real user mid-sign-in, which is silent.
 func (d *DB) EvictOldestClient(ctx context.Context) (string, error) {
 	var id string
 	now := d.Now().Unix()
@@ -424,6 +426,7 @@ func (d *DB) EvictOldestClient(ctx context.Context) (string, error) {
 		`DELETE FROM clients WHERE client_id = (
 		   SELECT c.client_id FROM clients c
 		   WHERE c.first_party = 0
+		     AND c.created_at < ?
 		     AND NOT EXISTS (
 		       SELECT 1 FROM pending p
 		       WHERE p.client_id = c.client_id AND p.state IS NOT NULL AND p.expires_at >= ?)
@@ -431,7 +434,7 @@ func (d *DB) EvictOldestClient(ctx context.Context) (string, error) {
 		       SELECT 1 FROM codes k
 		       WHERE k.client_id = c.client_id AND k.expires_at >= ?)
 		   ORDER BY c.used_at ASC, c.created_at ASC LIMIT 1
-		 ) RETURNING client_id`, now, now).Scan(&id)
+		 ) RETURNING client_id`, now-int64(requestTTL.Seconds()), now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -577,6 +580,10 @@ func (d *DB) TakePending(ctx context.Context, state string) (Pending, error) {
 	if d.Now().After(p.Expires) {
 		return Pending{}, ErrNoState
 	}
+	// This row is gone now, and the code does not exist yet: the upstream
+	// exchange and introspection run in between. Touching the client keeps it
+	// off the front of the eviction order for that window.
+	d.touchClient(ctx, p.ClientID)
 	return p, nil
 }
 

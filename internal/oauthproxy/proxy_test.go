@@ -808,6 +808,8 @@ func TestRegisterEvictsRatherThanRefusing(t *testing.T) {
 	h.p.MaxClients = 2
 	first := h.register(t, `{"redirect_uris":["https://a.example/cb"]}`)
 	h.register(t, `{"redirect_uris":["https://b.example/cb"]}`)
+	// Nothing young is evictable, so age the table past one request lifetime.
+	h.now = h.now.Add(requestTTL + time.Minute)
 	h.register(t, `{"redirect_uris":["https://c.example/cb"]}`)
 
 	n, err := h.db.CountClients(context.Background())
@@ -827,16 +829,21 @@ func TestRegisterEvictsRatherThanRefusing(t *testing.T) {
 // under their own sign-in.
 func TestEvictionSparesAClientMidFlow(t *testing.T) {
 	h := newHarness(t)
-	h.p.MaxClients = 2
+	h.p.MaxClients = 3
+	// Two clients old enough to be evictable.
+	h.register(t, `{"redirect_uris":["https://old1.example/cb"]}`)
+	h.register(t, `{"redirect_uris":["https://old2.example/cb"]}`)
+	h.now = h.now.Add(requestTTL + time.Minute)
+
+	// The victim registers and is mid sign-in: approved, waiting on the
+	// provider. The clock does not move again, or its own approval would
+	// expire and the test would prove nothing.
 	victim, _, redirect := h.registerClient(t)
-	// The victim is mid-flow: approved and waiting on the upstream.
 	rq, ck := h.startAuthorize(t, victim, redirect, randomString(32), "s")
 	h.approve(t, rq, "jsp", ck)
 
-	h.register(t, `{"redirect_uris":["https://spam1.example/cb"]}`)
-	h.register(t, `{"redirect_uris":["https://spam2.example/cb"]}`)
-	h.register(t, `{"redirect_uris":["https://spam3.example/cb"]}`)
-
+	// A registration that has to make room must take one of the old ones.
+	h.register(t, `{"redirect_uris":["https://spam.example/cb"]}`)
 	if _, err := h.db.Client(context.Background(), victim); err != nil {
 		t.Fatalf("a client with a sign-in in flight was evicted: %v", err)
 	}

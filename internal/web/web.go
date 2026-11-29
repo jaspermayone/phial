@@ -663,6 +663,15 @@ func (u *UI) consentPage(w http.ResponseWriter, r *http.Request, s *auth.Session
 			Error: "This sign-in request is unknown, has expired, or was started in a different browser. Start again from the app."})
 		return
 	}
+	// form-action is enforced against the policy of the document holding the
+	// form, and this form answers off-origin: Approve goes to the provider,
+	// Deny to the client's own redirect URI. A 3xx response's own CSP is
+	// never installed as a policy, so widening it there did nothing and
+	// Firefox cancelled both buttons. Omitting the directive on this one
+	// page is what actually works: default-src 'none' does not cover
+	// form-action, and the session, the CSRF token and base-uri 'none'
+	// carry the defence it would have added.
+	w.Header().Set("Content-Security-Policy", csp)
 	u.show(w, r, s, v, "consent", page{Title: "Approve this app?", Data: req})
 }
 
@@ -684,28 +693,11 @@ func (u *UI) consent(w http.ResponseWriter, r *http.Request, s *auth.Session, v 
 		u.show(w, r, s, v, "error", page{Title: "Sign-in failed", Error: err.Error()})
 		return
 	}
-	// ServeHTTP sets form-action 'self' on every response. Firefox enforces
-	// that against a form navigation and re-checks it on each redirect, so
-	// answering this POST with the provider's URL needs the provider's origin
-	// named here. Only this one response is widened, and only to the origin
-	// the proxy just returned.
-	if origin := originOf(to); origin != "" {
-		w.Header().Set("Content-Security-Policy", csp+" form-action 'self' "+origin)
-	}
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
-// csp is every directive except form-action, which the consent page extends
-// with the provider's origin. Firefox enforces form-action against a form
-// navigation and re-checks it on each redirect, so the consent POST cannot
-// answer with the provider's URL under a bare 'self'.
+// csp is every directive except form-action. Every page adds form-action
+// 'self'; the consent page leaves it off, because its form legitimately
+// answers to the provider and to the client's redirect URI, and a browser
+// enforces the directive from that document's own policy.
 const csp = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none';"
-
-// originOf reduces an absolute URL to scheme and host, for a CSP source.
-func originOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-	return u.Scheme + "://" + u.Host
-}

@@ -168,8 +168,14 @@ type registrationRequest struct {
 	Scope                   string   `json:"scope"`
 }
 
-// maxRedirectURIs bounds one registration. A client needs one or two.
-const maxRedirectURIs = 8
+// maxRedirectURIs bounds one registration. A client needs one or two, and
+// maxRedirectURILen bounds each: registration is unauthenticated, so without
+// a length cap a flood could write a large row for every one of the ten
+// thousand clients the table allows.
+const (
+	maxRedirectURIs   = 8
+	maxRedirectURILen = 512
+)
 
 // Register handles POST /oauth/register: it stores a client and returns
 // credentials for it.
@@ -192,6 +198,11 @@ func (p *Proxy) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, u := range req.RedirectURIs {
+		if len(u) > maxRedirectURILen {
+			writeError(w, http.StatusBadRequest, "invalid_redirect_uri",
+				fmt.Sprintf("a redirect_uri may be at most %d bytes", maxRedirectURILen))
+			return
+		}
 		if err := checkRedirectURI(u); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_redirect_uri", err.Error())
 			return
@@ -716,6 +727,13 @@ func (p *Proxy) checkSubject(ctx context.Context, accessToken, approvedBy string
 // like phial's own, so there is no point at which phial could name a
 // self-registered client to the user. Refusing them keeps the consent
 // guarantee intact.
+//
+// For a configured public id this endpoint is an unauthenticated relay to the
+// provider's device endpoint: the id is not a secret, and phial holds no
+// credential for it. The provider's own screen, where the user types the
+// code, is the only gate, exactly as it was before the proxy existed. phial
+// adds what it can: the scope is phial's, not the caller's, and the token
+// still has to pass allowed_users at /oauth/token.
 func (p *Proxy) Device(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "the form could not be read")
@@ -743,6 +761,11 @@ func (p *Proxy) Device(w http.ResponseWriter, r *http.Request) {
 // firstPartyForm carries a first-party client's own upstream identity, with
 // its credential, so the token comes back with its own audience exactly as
 // it did before the proxy existed.
+//
+// The caller's scope is never forwarded. phial fixes the upstream scope set,
+// and this form is built from a request that carries no credential for a
+// configured public id, so a caller could otherwise ask the provider for
+// scopes phial never requested.
 func (p *Proxy) firstPartyForm(r *http.Request, c *Client, up Upstream, form url.Values) url.Values {
 	form.Set("client_id", c.ID)
 	if s := r.PostFormValue("client_secret"); s != "" {
@@ -752,8 +775,8 @@ func (p *Proxy) firstPartyForm(r *http.Request, c *Client, up Upstream, form url
 	} else if c.ID == up.ClientID && up.ClientSecret != "" {
 		form.Set("client_secret", up.ClientSecret)
 	}
-	if s := r.PostFormValue("scope"); s != "" {
-		form.Set("scope", s)
+	if len(up.Scopes) > 0 {
+		form.Set("scope", strings.Join(up.Scopes, " "))
 	}
 	return form
 }
@@ -821,6 +844,13 @@ func (p *Proxy) authClient(r *http.Request) (*Client, string, string) {
 		// call. Letting it through unauthenticated would make this endpoint
 		// mint that client's tokens for anyone who knows its id, and the id
 		// is not a secret: it is logged at startup and documented.
+		if p.ConfidentialID == "" {
+			// Misconfiguration, not a public client: without an id to
+			// compare against, every first-party client would
+			// authenticate with nothing.
+			slog.Error("oauthproxy: ConfidentialID is unset, so no first-party client can be authenticated")
+			return nil, "server_error", "the server is misconfigured"
+		}
 		if c.ID == p.ConfidentialID {
 			if p.ConfidentialSecret == "" {
 				// Configured as a public client upstream: PKCE holds instead.

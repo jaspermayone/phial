@@ -2,6 +2,7 @@ package oauthproxy
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -430,7 +431,7 @@ func TestEvictIdleClients(t *testing.T) {
 }
 
 func TestEvictOldestClientSkipsFirstParty(t *testing.T) {
-	d, _ := newDB(t)
+	d, now := newDB(t)
 	ctx := context.Background()
 	if err := d.SeedFirstParty(ctx, []string{"lard"}); err != nil {
 		t.Fatal(err)
@@ -438,6 +439,8 @@ func TestEvictOldestClientSkipsFirstParty(t *testing.T) {
 	if err := d.CreateClient(ctx, &Client{ID: "phc_1", RedirectURIs: []string{"https://a.example/cb"}, AuthMethod: AuthNone}, ""); err != nil {
 		t.Fatal(err)
 	}
+	// Past the age floor, or nothing is evictable at all.
+	*now = now.Add(requestTTL + time.Minute)
 	id, err := d.EvictOldestClient(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -494,5 +497,154 @@ func TestReopenKeepsClients(t *testing.T) {
 	}
 	if !c.CheckSecret("s") {
 		t.Error("the client did not survive a reopen")
+	}
+}
+
+// TestMigrateRebuildsAnOlderFile is the regression test both Sonnet and Opus
+// asked for by name. migrate() is where the round 3 high lived: a file
+// written before the version table existed read as "brand new", kept its old
+// columns, and was stamped current, so every approval failed on a missing
+// column for good. Nothing covered it.
+func TestMigrateRebuildsAnOlderFile(t *testing.T) {
+	ctx := context.Background()
+
+	// The round 2 schema, as it actually shipped on this branch: no
+	// schema_version, no upstream column, and an approvals table.
+	const oldSchema = `
+CREATE TABLE clients (
+  client_id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '', redirect_uris TEXT NOT NULL,
+  auth_method TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
+  first_party INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+  used_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE pending (
+  id TEXT PRIMARY KEY, state TEXT UNIQUE, client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL, client_state TEXT NOT NULL,
+  challenge TEXT NOT NULL, scope TEXT NOT NULL, verifier TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '', browser TEXT NOT NULL DEFAULT '',
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE codes (
+  code_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL, challenge TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT '', token TEXT NOT NULL,
+  issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+);
+CREATE TABLE refresh_bindings (
+  token_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL, bound_at INTEGER NOT NULL
+);
+CREATE TABLE approvals (
+  subject TEXT NOT NULL, client_id TEXT NOT NULL, granted_at INTEGER NOT NULL,
+  PRIMARY KEY (subject, client_id)
+);
+INSERT INTO clients (client_id, redirect_uris, auth_method, created_at)
+  VALUES ('phc_old', '["https://a.example/cb"]', 'none', 1);
+`
+
+	write := func(t *testing.T, extra string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "oauth.db")
+		raw, err := sql.Open("sqlite", "file:"+path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := raw.Exec(oldSchema + extra); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	for _, c := range []struct{ name, extra string }{
+		// No version table at all: the state that caused the high.
+		{"unversioned", ""},
+		// Stamped by the broken build, which claimed to be current while
+		// missing columns. have(2) != schemaVersion(3) catches it.
+		{"stamped at an older version", `CREATE TABLE schema_version (version INTEGER NOT NULL);
+			INSERT INTO schema_version (version) VALUES (2);`},
+		// A version table with no row is as unknown as none at all.
+		{"versioned but empty", `CREATE TABLE schema_version (version INTEGER NOT NULL);`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, err := Open(write(t, c.extra))
+			if err != nil {
+				t.Fatalf("Open on an older file: %v", err)
+			}
+			defer d.Close()
+
+			// Rebuilt, so the old row is gone rather than carried forward
+			// with the wrong columns.
+			if _, err := d.Client(ctx, "phc_old"); !errors.Is(err, ErrNoClient) {
+				t.Errorf("the old client survived the rebuild: %v", err)
+			}
+			// The columns the round 3 code needs now exist, which is what
+			// actually broke: every approval failed here.
+			id, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "b"})
+			if err != nil {
+				t.Fatalf("PutRequest after the rebuild: %v", err)
+			}
+			if err := d.Approve(ctx, id, "jsp", "b", "st-1"); err != nil {
+				t.Fatalf("Approve after the rebuild: %v", err)
+			}
+			if err := d.BindRefresh(ctx, "rt", "phc_1", "lard"); err != nil {
+				t.Fatalf("BindRefresh after the rebuild: %v", err)
+			}
+			if _, err := d.PutCode(ctx, Code{ClientID: "phc_1", UpstreamID: "lard", Token: []byte(`{}`)}); err != nil {
+				t.Fatalf("PutCode after the rebuild: %v", err)
+			}
+			// The dead table from the old schema is gone.
+			var approvals int
+			_ = d.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'approvals'`).Scan(&approvals)
+			if approvals != 0 {
+				t.Error("the approvals table survived the rebuild")
+			}
+		})
+	}
+
+	t.Run("a current file is left alone", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "oauth.db")
+		d, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.CreateClient(ctx, &Client{ID: "phc_keep", RedirectURIs: []string{"https://a.example/cb"}, AuthMethod: AuthNone}, ""); err != nil {
+			t.Fatal(err)
+		}
+		d.Close()
+
+		again, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer again.Close()
+		if _, err := again.Client(ctx, "phc_keep"); err != nil {
+			t.Errorf("a current file was rebuilt and lost its clients: %v", err)
+		}
+	})
+}
+
+// TestEvictionSparesAYoungClient isolates the age floor rather than relying
+// on the ORDER BY, which an approved client passes anyway.
+func TestEvictionSparesAYoungClient(t *testing.T) {
+	d, now := newDB(t)
+	ctx := context.Background()
+	if err := d.CreateClient(ctx, &Client{ID: "phc_young", RedirectURIs: []string{"https://a.example/cb"}, AuthMethod: AuthNone}, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Never approved, so nothing but its age protects it.
+	if id, err := d.EvictOldestClient(ctx); err != nil {
+		t.Fatal(err)
+	} else if id != "" {
+		t.Fatalf("evicted %q; a client younger than one request lifetime must be spared", id)
+	}
+	// Past the floor it becomes evictable.
+	*now = now.Add(requestTTL + time.Minute)
+	if id, err := d.EvictOldestClient(ctx); err != nil {
+		t.Fatal(err)
+	} else if id != "phc_young" {
+		t.Fatalf("evicted %q, want phc_young once it is old enough", id)
 	}
 }

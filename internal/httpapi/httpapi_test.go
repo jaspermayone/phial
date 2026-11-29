@@ -526,6 +526,9 @@ func TestConsentPageGuards(t *testing.T) {
 	t.Cleanup(func() { pdb.Close() })
 	proxy := &oauthproxy.Proxy{
 		DB: pdb, HTTP: up.Client(), Permit: m.Allowed,
+		// Set the way serve() does, so this exercises the real
+		// client-authentication path rather than leaving it unset.
+		ConfidentialID: "lard", ConfidentialSecret: "s",
 		Subject: func(context.Context, string) (string, error) { return "jsp", nil },
 		Resolve: func(ctx context.Context) (oauthproxy.Upstream, error) {
 			e, err := oa.Endpoints(ctx)
@@ -600,6 +603,7 @@ func TestConsentPageGuards(t *testing.T) {
 	// 3. The page renders and names the app. A GET must not approve.
 	resp, _ = c.Get(srv.URL + loc)
 	body, _ := io.ReadAll(resp.Body)
+	pagePolicy := resp.Header.Get("Content-Security-Policy")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("consent page = %d, body %s", resp.StatusCode, body)
@@ -640,11 +644,22 @@ func TestConsentPageGuards(t *testing.T) {
 		t.Fatalf("approve = %d -> %q, want the provider", resp.StatusCode, next)
 	}
 
-	// 6. Firefox re-checks form-action on each redirect of a form
-	// navigation, so this one response has to name the provider origin or
-	// the sign-in is cancelled in that browser.
-	policy := resp.Header.Get("Content-Security-Policy")
-	if !strings.Contains(policy, "form-action 'self' "+up.URL) {
-		t.Errorf("consent response CSP = %q, want form-action to allow %q", policy, up.URL)
+	// 6. form-action is enforced from the policy of the document holding the
+	// form, and this form answers off-origin: Approve to the provider, Deny
+	// to the client. So the consent page itself must not carry the
+	// directive. A widened header on the redirect, which an earlier version
+	// set, is never installed as a policy and Firefox cancelled both
+	// buttons.
+	if strings.Contains(pagePolicy, "form-action") {
+		t.Errorf("consent page CSP = %q, want no form-action so the form can answer off-origin", pagePolicy)
+	}
+	if !strings.Contains(pagePolicy, "base-uri 'none'") {
+		t.Errorf("consent page CSP = %q, want base-uri none kept", pagePolicy)
+	}
+	// Every other page keeps it.
+	home, _ := c.Get(srv.URL + "/")
+	home.Body.Close()
+	if p := home.Header.Get("Content-Security-Policy"); !strings.Contains(p, "form-action 'self'") {
+		t.Errorf("home CSP = %q, want form-action self", p)
 	}
 }
