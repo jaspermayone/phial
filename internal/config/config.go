@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+
 	"strconv"
 	"strings"
 	"time"
@@ -325,13 +325,13 @@ func (c *Config) validate() error {
 		}
 		// The consent page approves as the UI session's subject, and the
 		// callback holds the provider's sub to it. A token sign-in acts as
-		// primary_user, so unless that is the provider's sub for the same
-		// person, every proxied sign-in fails after consent with a message
-		// that blames the user.
-		if c.Auth.ProxyRegistration && c.Auth.UILogin == "token" {
-			if len(c.Auth.AllowedUsers) > 0 && !slices.Contains(c.Auth.AllowedUsers, c.PrimaryUser) {
-				return fmt.Errorf("auth: proxy_registration with ui_login = token approves as primary_user (%q), which is not in allowed_users; set ui_login = oauth, or make primary_user the provider's sub", c.PrimaryUser)
-			}
+		// primary_user, which is a configured string and almost never the
+		// provider's sub, so every proxied sign-in would fail after consent
+		// with a message that blames the user. The earlier version of this
+		// check only fired when allowed_users excluded primary_user, which
+		// is a different and much rarer mistake.
+		if c.Auth.ProxyRegistration && c.Auth.UILogin != "oauth" {
+			return errors.New("auth: proxy_registration needs ui_login = oauth; the consent page approves as the signed-in subject, and a token sign-in acts as primary_user, which the provider's sub will not match")
 		}
 	case "none":
 		if c.Auth.ProxyRegistration {

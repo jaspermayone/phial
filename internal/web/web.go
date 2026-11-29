@@ -133,7 +133,7 @@ func New(o Options) (*UI, error) {
 // ServeHTTP adds security headers and routes.
 func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	h.Set("Content-Security-Policy", csp+" form-action 'self'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "same-origin")
 	h.Set("X-Frame-Options", "DENY")
@@ -684,7 +684,28 @@ func (u *UI) consent(w http.ResponseWriter, r *http.Request, s *auth.Session, v 
 		u.show(w, r, s, v, "error", page{Title: "Sign-in failed", Error: err.Error()})
 		return
 	}
-	// to is on phial, which keeps this inside the Content-Security-Policy
-	// form-action of the page the form came from. It then forwards upstream.
+	// ServeHTTP sets form-action 'self' on every response. Firefox enforces
+	// that against a form navigation and re-checks it on each redirect, so
+	// answering this POST with the provider's URL needs the provider's origin
+	// named here. Only this one response is widened, and only to the origin
+	// the proxy just returned.
+	if origin := originOf(to); origin != "" {
+		w.Header().Set("Content-Security-Policy", csp+" form-action 'self' "+origin)
+	}
 	http.Redirect(w, r, to, http.StatusSeeOther)
+}
+
+// csp is every directive except form-action, which the consent page extends
+// with the provider's origin. Firefox enforces form-action against a form
+// navigation and re-checks it on each redirect, so the consent POST cannot
+// answer with the provider's URL under a bare 'self'.
+const csp = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none';"
+
+// originOf reduces an absolute URL to scheme and host, for a CSP source.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }

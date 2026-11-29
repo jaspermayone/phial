@@ -636,14 +636,15 @@ func TestConsentPageGuards(t *testing.T) {
 		url.Values{"csrf": {string(mt[1])}, "rq": {rq}, "decision": {"approve"}})
 	resp.Body.Close()
 	next := resp.Header.Get("Location")
-	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(next, oauthproxy.PathContinue) {
-		t.Fatalf("approve = %d -> %q, want a redirect to %s", resp.StatusCode, next, oauthproxy.PathContinue)
+	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(next, up.URL) {
+		t.Fatalf("approve = %d -> %q, want the provider", resp.StatusCode, next)
 	}
 
-	// 6. The continue hop is what points at the provider.
-	resp, _ = c.Get(srv.URL + next)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(resp.Header.Get("Location"), up.URL) {
-		t.Fatalf("continue = %d -> %q, want the provider", resp.StatusCode, resp.Header.Get("Location"))
+	// 6. Firefox re-checks form-action on each redirect of a form
+	// navigation, so this one response has to name the provider origin or
+	// the sign-in is cancelled in that browser.
+	policy := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(policy, "form-action 'self' "+up.URL) {
+		t.Errorf("consent response CSP = %q, want form-action to allow %q", policy, up.URL)
 	}
 }

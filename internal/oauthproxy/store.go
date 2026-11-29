@@ -95,7 +95,7 @@ const (
 // durable user data: a client can register again and a code lives two
 // minutes, so an older file is rebuilt rather than migrated. Without the
 // check, an older file made the server fail to start on an unknown column.
-const schemaVersion = 2
+const schemaVersion = 3
 
 const schema = `
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -121,12 +121,12 @@ CREATE TABLE IF NOT EXISTS pending (
   verifier     TEXT NOT NULL,
   subject      TEXT NOT NULL DEFAULT '',
   browser      TEXT NOT NULL,
-  upstream     TEXT NOT NULL DEFAULT '',
   expires_at   INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS codes (
   code_hash    TEXT PRIMARY KEY,
   client_id    TEXT NOT NULL,
+  upstream_id  TEXT NOT NULL DEFAULT '',
   redirect_uri TEXT NOT NULL,
   challenge    TEXT NOT NULL,
   subject      TEXT NOT NULL DEFAULT '',
@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS codes (
 CREATE TABLE IF NOT EXISTS refresh_bindings (
   token_hash TEXT PRIMARY KEY,
   client_id  TEXT NOT NULL,
+  upstream_id TEXT NOT NULL DEFAULT '',
   bound_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_expiry ON pending (expires_at);
@@ -186,9 +187,38 @@ func Open(path string) (*DB, error) {
 }
 
 func (d *DB) migrate() error {
-	var have int
-	// A missing table means a new file, which reads as version 0.
-	_ = d.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&have)
+	// Tell a brand-new file from one written before the version table
+	// existed. Both answer 0 to the query below, the first because the table
+	// is empty and the second because the query errors, and treating the
+	// second as new leaves its old columns in place: CREATE TABLE IF NOT
+	// EXISTS is a no-op on a table that exists, so the file would be stamped
+	// current while missing columns the code needs. Three reviewers found
+	// that, each by a different route.
+	var tables int
+	if err := d.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('clients', 'pending', 'codes')`).
+		Scan(&tables); err != nil {
+		return fmt.Errorf("oauthproxy schema probe: %w", err)
+	}
+	var versioned int
+	if err := d.db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'`).
+		Scan(&versioned); err != nil {
+		return fmt.Errorf("oauthproxy schema probe: %w", err)
+	}
+	have := 0
+	switch {
+	case versioned > 0:
+		if err := d.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&have); err != nil {
+			return fmt.Errorf("oauthproxy schema version: %w", err)
+		}
+		// A versioned file with no row is as unknown as an unversioned one.
+		if have == 0 && tables > 0 {
+			have = 1
+		}
+	case tables > 0:
+		have = 1 // an unversioned file that already holds the old tables
+	}
 	if have != 0 && have != schemaVersion {
 		slog.Warn("oauthproxy: rebuilding the client database for a new schema; clients will register again",
 			"had", have, "want", schemaVersion)
@@ -381,18 +411,27 @@ func (d *DB) EvictIdleClients(ctx context.Context) (int64, error) {
 }
 
 // EvictOldestClient drops the least recently useful self-registered client,
-// so a full table refuses no one for good. A client with an authorization in
-// flight is never chosen: a registration flood would otherwise push a real
-// user's client out from under their own sign-in.
+// so a full table refuses no one for good. A client is spared while a sign-in
+// of its own is in flight: a registration flood would otherwise push a real
+// user's client out from under them. In flight means an *approved*
+// authorization or an unredeemed code, not a bare unapproved request:
+// /oauth/authorize needs no authentication, so protecting those would let an
+// attacker make its own registrations unevictable and walk past the cap.
 func (d *DB) EvictOldestClient(ctx context.Context) (string, error) {
 	var id string
+	now := d.Now().Unix()
 	err := d.db.QueryRowContext(ctx,
 		`DELETE FROM clients WHERE client_id = (
 		   SELECT c.client_id FROM clients c
 		   WHERE c.first_party = 0
-		     AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.client_id = c.client_id AND p.expires_at >= ?)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM pending p
+		       WHERE p.client_id = c.client_id AND p.state IS NOT NULL AND p.expires_at >= ?)
+		     AND NOT EXISTS (
+		       SELECT 1 FROM codes k
+		       WHERE k.client_id = c.client_id AND k.expires_at >= ?)
 		   ORDER BY c.used_at ASC, c.created_at ASC LIMIT 1
-		 ) RETURNING client_id`, d.Now().Unix()).Scan(&id)
+		 ) RETURNING client_id`, now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -420,7 +459,6 @@ type Pending struct {
 	Verifier    string // phial's PKCE verifier toward the upstream
 	Subject     string // who approved it, set at approval
 	Browser     string // hash of the browser cookie, set when it was created
-	Upstream    string // where to send the browser once approved
 	Expires     time.Time
 }
 
@@ -478,50 +516,35 @@ func (d *DB) Request(ctx context.Context, id, browser string) (Pending, error) {
 	return p, nil
 }
 
-// Approve marks a request approved by subject and records where to send the
-// browser next. It fails if the request is gone, expired, already approved
-// or was started in another browser, so one consent cannot start two
-// sign-ins.
-func (d *DB) Approve(ctx context.Context, id, subject, browser, upstream string) (string, error) {
+// Approve marks a request approved by subject, under the state the caller
+// minted. It fails if the request is gone, expired, already approved or was
+// started in another browser, so one consent cannot start two sign-ins.
+//
+// The state comes in rather than out so that approving is a single write.
+// An earlier version minted it here and stored the upstream URL in a second
+// statement, which left a row approved but unusable when the second one
+// failed, with no way to re-approve it.
+func (d *DB) Approve(ctx context.Context, id, subject, browser, state string) error {
 	req, err := d.Request(ctx, id, browser)
 	if err != nil {
-		return "", err
+		return err
 	}
-	state := randomString(24)
 	res, err := d.db.ExecContext(ctx,
-		`UPDATE pending SET state = ?, subject = ?, upstream = ?, expires_at = ?
+		`UPDATE pending SET state = ?, subject = ?, expires_at = ?
 		 WHERE id = ? AND state IS NULL AND expires_at >= ?`,
-		state, subject, upstream, d.Now().Add(pendingTTL).Unix(), id, d.Now().Unix())
+		state, subject, d.Now().Add(pendingTTL).Unix(), id, d.Now().Unix())
 	if err != nil {
-		return "", err
+		return err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return "", err
+		return err
 	}
 	if n == 0 {
-		return "", ErrNoRequest
+		return ErrNoRequest
 	}
 	// An approved client is in flight, so it must not be evicted now.
 	d.touchClient(ctx, req.ClientID)
-	return state, nil
-}
-
-// SetUpstream records where an approved authorization sends the browser.
-// Approve mints the state, so the URL that carries it is written after.
-func (d *DB) SetUpstream(ctx context.Context, state, upstream string) error {
-	res, err := d.db.ExecContext(ctx,
-		`UPDATE pending SET upstream = ? WHERE state = ?`, upstream, state)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return ErrNoState
-	}
 	return nil
 }
 
@@ -529,33 +552,6 @@ func (d *DB) SetUpstream(ctx context.Context, state, upstream string) error {
 func (d *DB) DeleteRequest(ctx context.Context, id string) error {
 	_, err := d.db.ExecContext(ctx, `DELETE FROM pending WHERE id = ? AND state IS NULL`, id)
 	return err
-}
-
-// UpstreamFor returns where an approved authorization should send the
-// browser, without consuming it. The consent POST answers with a local
-// redirect to this, so the form's own response never points off-site.
-func (d *DB) UpstreamFor(ctx context.Context, state, browser string) (string, error) {
-	if state == "" {
-		return "", ErrNoState
-	}
-	var upstream, want string
-	var exp int64
-	err := d.db.QueryRowContext(ctx,
-		`SELECT upstream, browser, expires_at FROM pending WHERE state = ?`, state).
-		Scan(&upstream, &want, &exp)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNoState
-	}
-	if err != nil {
-		return "", err
-	}
-	if d.Now().After(time.Unix(exp, 0).UTC()) {
-		return "", ErrNoState
-	}
-	if browser == "" || subtle.ConstantTimeCompare([]byte(browser), []byte(want)) != 1 {
-		return "", ErrNotYours
-	}
-	return upstream, nil
 }
 
 // TakePending consumes the approved authorization for state. It is removed
@@ -568,9 +564,9 @@ func (d *DB) TakePending(ctx context.Context, state string) (Pending, error) {
 	var exp int64
 	err := d.db.QueryRowContext(ctx,
 		`DELETE FROM pending WHERE state = ?
-		 RETURNING id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, subject, browser, upstream, expires_at`, state).
+		 RETURNING id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, subject, browser, expires_at`, state).
 		Scan(&p.ID, &p.State, &p.ClientID, &p.RedirectURI, &p.ClientState, &p.Challenge, &p.Scope,
-			&p.Verifier, &p.Subject, &p.Browser, &p.Upstream, &exp)
+			&p.Verifier, &p.Subject, &p.Browser, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Pending{}, ErrNoState
 	}
@@ -587,7 +583,11 @@ func (d *DB) TakePending(ctx context.Context, state string) (Pending, error) {
 // Code is one of phial's authorization codes, holding the upstream token
 // response until the client collects it.
 type Code struct {
-	ClientID    string
+	ClientID string
+	// UpstreamID is the upstream client id the token was actually obtained
+	// under. A refresh has to use the same one, and it is not always the
+	// downstream client: the code flow always exchanges as auth.client_id.
+	UpstreamID  string
 	RedirectURI string
 	Challenge   string
 	Subject     string
@@ -605,9 +605,9 @@ func (d *DB) PutCode(ctx context.Context, c Code) (string, error) {
 	code := randomString(32)
 	now := d.Now()
 	_, err := d.db.ExecContext(ctx,
-		`INSERT INTO codes (code_hash, client_id, redirect_uri, challenge, subject, token, issued_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		hashSecret(code), c.ClientID, c.RedirectURI, c.Challenge, c.Subject, string(c.Token),
+		`INSERT INTO codes (code_hash, client_id, upstream_id, redirect_uri, challenge, subject, token, issued_at, expires_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		hashSecret(code), c.ClientID, c.UpstreamID, c.RedirectURI, c.Challenge, c.Subject, string(c.Token),
 		now.Unix(), now.Add(codeTTL).Unix())
 	if err != nil {
 		return "", err
@@ -623,8 +623,8 @@ func (d *DB) TakeCode(ctx context.Context, code string) (Code, error) {
 	var issued, exp int64
 	err := d.db.QueryRowContext(ctx,
 		`DELETE FROM codes WHERE code_hash = ?
-		 RETURNING client_id, redirect_uri, challenge, subject, token, issued_at, expires_at`, hashSecret(code)).
-		Scan(&c.ClientID, &c.RedirectURI, &c.Challenge, &c.Subject, &token, &issued, &exp)
+		 RETURNING client_id, upstream_id, redirect_uri, challenge, subject, token, issued_at, expires_at`, hashSecret(code)).
+		Scan(&c.ClientID, &c.UpstreamID, &c.RedirectURI, &c.Challenge, &c.Subject, &token, &issued, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Code{}, ErrNoCode
 	}
@@ -643,27 +643,32 @@ func (d *DB) TakeCode(ctx context.Context, code string) (Code, error) {
 // Without this any client could present a refresh token it found and get a
 // live access token for its owner, because the upstream only checks the
 // token and phial's own credentials.
-func (d *DB) BindRefresh(ctx context.Context, token, clientID string) error {
+// It also records the upstream client id the token was issued under, which a
+// refresh has to reuse: the code flow always exchanges as auth.client_id even
+// for a first-party downstream client, so the two are not always the same.
+func (d *DB) BindRefresh(ctx context.Context, token, clientID, upstreamID string) error {
 	if token == "" {
 		return nil
 	}
 	_, err := d.db.ExecContext(ctx,
-		`INSERT INTO refresh_bindings (token_hash, client_id, bound_at) VALUES (?, ?, ?)
-		 ON CONFLICT (token_hash) DO UPDATE SET client_id = excluded.client_id, bound_at = excluded.bound_at`,
-		hashSecret(token), clientID, d.Now().Unix())
+		`INSERT INTO refresh_bindings (token_hash, client_id, upstream_id, bound_at) VALUES (?, ?, ?, ?)
+		 ON CONFLICT (token_hash) DO UPDATE SET
+		   client_id = excluded.client_id, upstream_id = excluded.upstream_id, bound_at = excluded.bound_at`,
+		hashSecret(token), clientID, upstreamID, d.Now().Unix())
 	return err
 }
 
-// RefreshOwner returns the client a refresh token belongs to, or "" when the
-// token was never bound here.
-func (d *DB) RefreshOwner(ctx context.Context, token string) (string, error) {
-	var id string
-	err := d.db.QueryRowContext(ctx,
-		`SELECT client_id FROM refresh_bindings WHERE token_hash = ?`, hashSecret(token)).Scan(&id)
+// RefreshOwner returns the client a refresh token belongs to and the upstream
+// client id it was issued under. The client is "" when the token was never
+// bound here.
+func (d *DB) RefreshOwner(ctx context.Context, token string) (clientID, upstreamID string, err error) {
+	err = d.db.QueryRowContext(ctx,
+		`SELECT client_id, upstream_id FROM refresh_bindings WHERE token_hash = ?`, hashSecret(token)).
+		Scan(&clientID, &upstreamID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
-	return id, err
+	return clientID, upstreamID, err
 }
 
 // DropRefresh forgets a binding, for a token the upstream has rotated away.

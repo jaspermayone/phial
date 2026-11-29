@@ -171,12 +171,14 @@ func serve(ctx context.Context) error {
 			return err
 		}
 		proxy = &oauthproxy.Proxy{
-			PublicURL: cfg.PublicURL,
-			DB:        pdb,
-			Scopes:    cfg.Auth.RequiredScopes,
-			Permit:    m.Allowed,
-			Secure:    cfg.SecureCookies(),
-			Subject:   oa.SubjectOf,
+			PublicURL:          cfg.PublicURL,
+			DB:                 pdb,
+			Scopes:             cfg.Auth.RequiredScopes,
+			Permit:             m.Allowed,
+			ConfidentialID:     cfg.Auth.ClientID,
+			ConfidentialSecret: cfg.Auth.ClientSecret,
+			Secure:             cfg.SecureCookies(),
+			Subject:            oa.SubjectOf,
 			Resolve: func(ctx context.Context) (oauthproxy.Upstream, error) {
 				e, err := oa.Endpoints(ctx)
 				if err != nil {

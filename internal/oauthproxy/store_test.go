@@ -189,18 +189,15 @@ func TestRequestNeedsApprovalBeforeItCanComplete(t *testing.T) {
 		}
 	}
 	// Approval mints the upstream state and records who approved.
-	state, err := d.Approve(ctx, id, "jsp", "browserhash", "")
-	if err != nil {
+	state := "st-minted"
+	if err := d.Approve(ctx, id, "jsp", "browserhash", state); err != nil {
 		t.Fatal(err)
-	}
-	if state == "" {
-		t.Fatal("approve returned no state")
 	}
 	// It is no longer a request, so it cannot be approved a second time.
 	if _, err := d.Request(ctx, id, "browserhash"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("approved request err = %v, want ErrNoRequest", err)
 	}
-	if _, err := d.Approve(ctx, id, "jsp", "browserhash", ""); !errors.Is(err, ErrNoRequest) {
+	if err := d.Approve(ctx, id, "jsp", "browserhash", "st-again"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("second approve err = %v, want ErrNoRequest", err)
 	}
 	// And now it completes once.
@@ -241,7 +238,7 @@ func TestRequestAndPendingExpire(t *testing.T) {
 	if _, err := d.Request(ctx, id, "browserhash"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("expired request err = %v, want ErrNoRequest", err)
 	}
-	if _, err := d.Approve(ctx, id, "jsp", "browserhash", ""); !errors.Is(err, ErrNoRequest) {
+	if err := d.Approve(ctx, id, "jsp", "browserhash", "st-x"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("approving an expired request err = %v, want ErrNoRequest", err)
 	}
 
@@ -249,8 +246,8 @@ func TestRequestAndPendingExpire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := d.Approve(ctx, id2, "jsp", "browserhash", "")
-	if err != nil {
+	state := "st-2"
+	if err := d.Approve(ctx, id2, "jsp", "browserhash", state); err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(pendingTTL + time.Second)
@@ -329,14 +326,14 @@ func TestCodeIsHashedAtRest(t *testing.T) {
 func TestRefreshBinding(t *testing.T) {
 	d, _ := newDB(t)
 	ctx := context.Background()
-	if owner, err := d.RefreshOwner(ctx, "never-bound"); err != nil || owner != "" {
+	if owner, _, err := d.RefreshOwner(ctx, "never-bound"); err != nil || owner != "" {
 		t.Fatalf("RefreshOwner on an unbound token = %q, %v", owner, err)
 	}
-	if err := d.BindRefresh(ctx, "rt-1", "phc_a"); err != nil {
+	if err := d.BindRefresh(ctx, "rt-1", "phc_a", "lard"); err != nil {
 		t.Fatal(err)
 	}
-	if owner, err := d.RefreshOwner(ctx, "rt-1"); err != nil || owner != "phc_a" {
-		t.Fatalf("RefreshOwner = %q, %v, want phc_a", owner, err)
+	if owner, up, err := d.RefreshOwner(ctx, "rt-1"); err != nil || owner != "phc_a" || up != "lard" {
+		t.Fatalf("RefreshOwner = %q/%q, %v, want phc_a/lard", owner, up, err)
 	}
 	// The token itself is not stored, only its hash.
 	var stored string
@@ -347,21 +344,21 @@ func TestRefreshBinding(t *testing.T) {
 		t.Fatal("the refresh token is stored in the clear")
 	}
 	// Rebinding moves it; dropping forgets it.
-	if err := d.BindRefresh(ctx, "rt-1", "phc_b"); err != nil {
+	if err := d.BindRefresh(ctx, "rt-1", "phc_b", "lard"); err != nil {
 		t.Fatal(err)
 	}
-	if owner, _ := d.RefreshOwner(ctx, "rt-1"); owner != "phc_b" {
+	if owner, _, _ := d.RefreshOwner(ctx, "rt-1"); owner != "phc_b" {
 		t.Errorf("after rebinding, owner = %q, want phc_b", owner)
 	}
 	d.DropRefresh(ctx, "rt-1")
-	if owner, _ := d.RefreshOwner(ctx, "rt-1"); owner != "" {
+	if owner, _, _ := d.RefreshOwner(ctx, "rt-1"); owner != "" {
 		t.Errorf("after dropping, owner = %q, want empty", owner)
 	}
 	// An empty token binds nothing, so it cannot become a wildcard owner.
-	if err := d.BindRefresh(ctx, "", "phc_a"); err != nil {
+	if err := d.BindRefresh(ctx, "", "phc_a", "lard"); err != nil {
 		t.Fatal(err)
 	}
-	if owner, _ := d.RefreshOwner(ctx, ""); owner != "" {
+	if owner, _, _ := d.RefreshOwner(ctx, ""); owner != "" {
 		t.Errorf("an empty refresh token has owner %q, want none", owner)
 	}
 }

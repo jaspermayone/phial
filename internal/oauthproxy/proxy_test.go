@@ -84,6 +84,11 @@ func newHarness(t *testing.T) *harness {
 		HTTP:      up.srv.Client(),
 		Permit:    func(s string) bool { return h.permitted[s] },
 		Subject:   func(context.Context, string) (string, error) { return h.subject, nil },
+		// phial's own upstream client and its secret, from config rather
+		// than from discovery: authenticating a client must not depend on a
+		// network call that can fail open.
+		ConfidentialID:     "lard",
+		ConfidentialSecret: "lard-secret",
 		Resolve: func(context.Context) (Upstream, error) {
 			return Upstream{
 				Authorization: up.srv.URL + "/authorize",
@@ -99,7 +104,6 @@ func newHarness(t *testing.T) *harness {
 	h.mux.HandleFunc("POST "+PathRegister, h.p.Register)
 	h.mux.HandleFunc("GET "+PathAuthorize, h.p.Authorize)
 	h.mux.HandleFunc("GET "+PathCallback, h.p.Callback)
-	h.mux.HandleFunc("GET "+PathContinue, h.p.Continue)
 	h.mux.HandleFunc("POST "+PathToken, h.p.Token)
 	h.mux.HandleFunc("POST "+PathDevice, h.p.Device)
 	return h
@@ -194,19 +198,10 @@ func (h *harness) approve(t *testing.T, id, subject string, ck *http.Cookie) str
 		req.AddCookie(ck)
 	}
 	rec := httptest.NewRecorder()
-	local, err := h.p.Approve(rec, req, id, subject)
+	upURL, err := h.p.Approve(rec, req, id, subject)
 	if err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	if !strings.HasPrefix(local, PathContinue) {
-		t.Fatalf("approve returned %q, want a URL on phial so form-action holds", local)
-	}
-	// The continue hop is what points off-site.
-	crec := h.do(httptest.NewRequest("GET", local, nil), ck)
-	if crec.Code != http.StatusFound {
-		t.Fatalf("continue: status %d, body %s", crec.Code, crec.Body.String())
-	}
-	upURL := crec.Header().Get("Location")
 	u, err := url.Parse(upURL)
 	if err != nil {
 		t.Fatal(err)
@@ -387,19 +382,6 @@ func TestCallbackRefusesADifferentBrowser(t *testing.T) {
 		if rec := h.callback(t, state, bad); rec.Code != http.StatusBadRequest {
 			t.Fatalf("callback with a wrong browser: status %d, want 400", rec.Code)
 		}
-	}
-}
-
-func TestContinueRefusesADifferentBrowser(t *testing.T) {
-	h := newHarness(t)
-	id, _, redirect := h.registerClient(t)
-	rq, ck := h.startAuthorize(t, id, redirect, randomString(32), "s")
-	local, err := h.p.Approve(httptest.NewRecorder(), withCookie(httptest.NewRequest("POST", PathConsent, nil), ck), rq, "jsp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec := h.do(httptest.NewRequest("GET", local, nil)); rec.Code != http.StatusBadRequest {
-		t.Fatalf("continue with no cookie: status %d, want 400", rec.Code)
 	}
 }
 
@@ -714,10 +696,13 @@ func TestRefreshIsBoundToItsOwnClient(t *testing.T) {
 	}
 }
 
-// TestRotationKeepsTheOldBindingWhenRebindingFails is the regression test for
-// the round 2 finding that a failed rebind still dropped the old binding,
-// leaving the client with a token it could never refresh.
-func TestRotationKeepsTheOldBindingWhenRebindingFails(t *testing.T) {
+// TestRefreshFailsClosedWhenItCannotRecordTheBinding is the regression test
+// for the round 2 finding that a failed rebind still dropped the old binding.
+// The rule now is that no token is handed out that the server cannot track:
+// the client would discard the one that still works and be unable to refresh
+// again. The earlier version of this test asserted nothing at all, which the
+// council caught.
+func TestRefreshFailsClosedWhenItCannotRecordTheBinding(t *testing.T) {
 	h := newHarness(t)
 	id, secret, redirect := h.registerClient(t)
 	verifier := randomString(32)
@@ -728,15 +713,17 @@ func TestRotationKeepsTheOldBindingWhenRebindingFails(t *testing.T) {
 	}, id, secret); rec.Code != http.StatusOK {
 		t.Fatalf("redeem: status %d", rec.Code)
 	}
-	// Close the database so the rebind write fails.
-	h.up.tokenBody = `{"access_token":"at-2","token_type":"Bearer","expires_in":3600,"refresh_token":"rotated-rt"}`
-	h.up.tokenStatus = http.StatusOK
+	// With the store unavailable every binding write fails.
 	h.db.Close()
-	h.postToken(url.Values{
+	rec := h.postToken(url.Values{
 		"grant_type": {"refresh_token"}, "refresh_token": {"upstream-rt"},
 	}, id, secret)
-	// Nothing to assert against a closed database beyond not panicking; the
-	// ordering itself is covered by TestRefreshRotationCarriesTheBinding.
+	if rec.Code == http.StatusOK {
+		t.Fatalf("status 200: a token was returned that the server cannot track")
+	}
+	if strings.Contains(rec.Body.String(), "access_token") {
+		t.Error("the response carried a token despite the failure")
+	}
 }
 
 func TestRefreshRotationCarriesTheBinding(t *testing.T) {
@@ -933,4 +920,328 @@ func oauthError(t *testing.T, body []byte) string {
 		t.Fatalf("response is not an OAuth error: %s", body)
 	}
 	return m.Error
+}
+
+// ---- restored guard tests ----
+//
+// Round 3 rewrote this file and dropped the twelve tests below. The council
+// review caught it: these cover paths that rounds 1 and 2 had already broken,
+// so losing them removed the only thing that would catch a regression. They
+// are back, adapted to the two-phase consent API.
+
+func TestRegisterAcceptsLoopbackHTTP(t *testing.T) {
+	for _, u := range []string{"http://127.0.0.1:1234/cb", "http://localhost:1234/cb", "http://[::1]:1234/cb"} {
+		if err := checkRedirectURI(u); err != nil {
+			t.Errorf("checkRedirectURI(%q) = %v, want nil", u, err)
+		}
+	}
+}
+
+func TestRegisterValidationRemainingCases(t *testing.T) {
+	h := newHarness(t)
+	for _, c := range []struct{ name, body, wantErr string }{
+		{"empty redirect_uris", `{"redirect_uris":[]}`, "invalid_redirect_uri"},
+		{"bad response type", `{"redirect_uris":["https://c.example/cb"],"response_types":["token"]}`, "invalid_client_metadata"},
+		{"too many redirect_uris", `{"redirect_uris":["https://a/1","https://a/2","https://a/3","https://a/4","https://a/5","https://a/6","https://a/7","https://a/8","https://a/9"]}`, "invalid_redirect_uri"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := h.do(httptest.NewRequest("POST", PathRegister, strings.NewReader(c.body)))
+			if rec.Code == http.StatusCreated {
+				t.Fatalf("registration was accepted: %s", rec.Body.String())
+			}
+			if got := oauthError(t, rec.Body.Bytes()); got != c.wantErr {
+				t.Errorf("error = %q, want %q", got, c.wantErr)
+			}
+		})
+	}
+}
+
+// TestAuthorizeErrorsThatMustNotRedirect guards the open-redirect rule: until
+// the client and its redirect URI are both verified, an error is shown here
+// and never sent to the address in the request.
+func TestAuthorizeErrorsThatMustNotRedirect(t *testing.T) {
+	h := newHarness(t)
+	id, _, redirect := h.registerClient(t)
+	verifier := randomString(32)
+
+	for _, c := range []struct {
+		name string
+		q    url.Values
+	}{
+		{"unknown client", url.Values{
+			"response_type": {"code"}, "client_id": {"phc_nope"}, "redirect_uri": {redirect},
+			"code_challenge": {challengeFor(verifier)}, "code_challenge_method": {"S256"},
+		}},
+		{"unregistered redirect_uri", url.Values{
+			"response_type": {"code"}, "client_id": {id},
+			"redirect_uri":   {"https://attacker.example/steal"},
+			"code_challenge": {challengeFor(verifier)}, "code_challenge_method": {"S256"},
+		}},
+		{"no client_id", url.Values{"response_type": {"code"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := h.do(httptest.NewRequest("GET", PathAuthorize+"?"+c.q.Encode(), nil))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status %d, want 400", rec.Code)
+			}
+			if loc := rec.Header().Get("Location"); loc != "" {
+				t.Errorf("redirected to %q; an unverified target must not be used", loc)
+			}
+		})
+	}
+}
+
+func TestAuthorizeErrorsThatRedirect(t *testing.T) {
+	h := newHarness(t)
+	id, _, redirect := h.registerClient(t)
+	verifier := randomString(32)
+
+	for _, c := range []struct {
+		name, want string
+		q          url.Values
+	}{
+		{"no PKCE challenge", "invalid_request", url.Values{
+			"response_type": {"code"}, "client_id": {id}, "redirect_uri": {redirect}, "state": {"s"},
+		}},
+		{"plain PKCE", "invalid_request", url.Values{
+			"response_type": {"code"}, "client_id": {id}, "redirect_uri": {redirect},
+			"state": {"s"}, "code_challenge": {verifier}, "code_challenge_method": {"plain"},
+		}},
+		{"token response type", "unsupported_response_type", url.Values{
+			"response_type": {"token"}, "client_id": {id}, "redirect_uri": {redirect},
+			"state": {"s"}, "code_challenge": {challengeFor(verifier)}, "code_challenge_method": {"S256"},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := h.do(httptest.NewRequest("GET", PathAuthorize+"?"+c.q.Encode(), nil))
+			if rec.Code != http.StatusFound {
+				t.Fatalf("status %d, want 302", rec.Code)
+			}
+			to, err := url.Parse(rec.Header().Get("Location"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(to.String(), redirect) {
+				t.Fatalf("redirected to %q, want the client's own URI", to)
+			}
+			if got := to.Query().Get("error"); got != c.want {
+				t.Errorf("error = %q, want %q", got, c.want)
+			}
+			if got := to.Query().Get("state"); got != "s" {
+				t.Errorf("state = %q, want it returned untouched", got)
+			}
+		})
+	}
+}
+
+func TestCallbackRejectsUnknownState(t *testing.T) {
+	h := newHarness(t)
+	if rec := h.callback(t, "invented", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", rec.Code)
+	}
+}
+
+func TestCallbackStateIsSingleUse(t *testing.T) {
+	h := newHarness(t)
+	id, _, redirect := h.registerClient(t)
+	rq, ck := h.startAuthorize(t, id, redirect, randomString(32), "s")
+	state := h.approve(t, rq, "jsp", ck)
+	if rec := h.callback(t, state, ck); rec.Code != http.StatusFound {
+		t.Fatalf("first callback: status %d", rec.Code)
+	}
+	if rec := h.callback(t, state, ck); rec.Code != http.StatusBadRequest {
+		t.Fatalf("replayed callback: status %d, want 400", rec.Code)
+	}
+}
+
+func TestCallbackForwardsUpstreamRefusal(t *testing.T) {
+	h := newHarness(t)
+	id, _, redirect := h.registerClient(t)
+	rq, ck := h.startAuthorize(t, id, redirect, randomString(32), "s")
+	state := h.approve(t, rq, "jsp", ck)
+
+	cb := PathCallback + "?" + url.Values{
+		"state": {state}, "error": {"access_denied"}, "error_description": {"the user said no"},
+	}.Encode()
+	rec := h.do(httptest.NewRequest("GET", cb, nil), ck)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status %d, want 302 back to the client", rec.Code)
+	}
+	back, _ := url.Parse(rec.Header().Get("Location"))
+	if got := back.Query().Get("error"); got != "access_denied" {
+		t.Errorf("error = %q", got)
+	}
+	if got := back.Query().Get("state"); got != "s" {
+		t.Errorf("state = %q", got)
+	}
+}
+
+func TestCallbackHandlesUpstreamTokenFailure(t *testing.T) {
+	h := newHarness(t)
+	id, _, redirect := h.registerClient(t)
+	h.up.tokenStatus = http.StatusBadRequest
+	h.up.tokenBody = `{"error":"invalid_grant"}`
+	rq, ck := h.startAuthorize(t, id, redirect, randomString(32), "s")
+	state := h.approve(t, rq, "jsp", ck)
+	rec := h.callback(t, state, ck)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status %d, want 302 back to the client", rec.Code)
+	}
+	back, _ := url.Parse(rec.Header().Get("Location"))
+	if got := back.Query().Get("error"); got != "server_error" {
+		t.Errorf("error = %q, want server_error", got)
+	}
+	if back.Query().Get("code") != "" {
+		t.Error("a code was issued after the upstream refused the exchange")
+	}
+}
+
+// TestCallbackRefusesWhenTheSubjectCannotBeRead keeps the fail-closed rule:
+// if introspection cannot say who signed in, no code is minted.
+func TestCallbackRefusesWhenTheSubjectCannotBeRead(t *testing.T) {
+	h := newHarness(t)
+	id, _, redirect := h.registerClient(t)
+	rq, ck := h.startAuthorize(t, id, redirect, randomString(32), "s")
+	state := h.approve(t, rq, "jsp", ck)
+
+	h.p.Subject = func(context.Context, string) (string, error) { return "", errors.New("introspection down") }
+	rec := h.callback(t, state, ck)
+	back, _ := url.Parse(rec.Header().Get("Location"))
+	if back.Query().Get("code") != "" {
+		t.Error("a code was issued without checking who signed in")
+	}
+	if got := back.Query().Get("error"); got != "access_denied" {
+		t.Errorf("error = %q, want access_denied", got)
+	}
+}
+
+func TestTokenClientAuthentication(t *testing.T) {
+	h := newHarness(t)
+	id, secret, redirect := h.registerClient(t)
+	verifier := randomString(32)
+
+	t.Run("wrong secret", func(t *testing.T) {
+		code := h.fullFlow(t, id, redirect, verifier, "s")
+		rec := h.postToken(url.Values{
+			"grant_type": {"authorization_code"}, "code": {code},
+			"redirect_uri": {redirect}, "code_verifier": {verifier},
+		}, id, "not-the-secret")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401", rec.Code)
+		}
+		if got := oauthError(t, rec.Body.Bytes()); got != "invalid_client" {
+			t.Errorf("error = %q, want invalid_client", got)
+		}
+	})
+
+	t.Run("no credentials", func(t *testing.T) {
+		code := h.fullFlow(t, id, redirect, verifier, "s")
+		rec := h.postToken(url.Values{
+			"grant_type": {"authorization_code"}, "code": {code},
+			"redirect_uri": {redirect}, "code_verifier": {verifier},
+		}, "", "")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("secret in the form", func(t *testing.T) {
+		code := h.fullFlow(t, id, redirect, verifier, "s")
+		rec := h.postToken(url.Values{
+			"grant_type": {"authorization_code"}, "code": {code},
+			"redirect_uri": {redirect}, "code_verifier": {verifier},
+			"client_id": {id}, "client_secret": {secret},
+		}, "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("unknown client", func(t *testing.T) {
+		rec := h.postToken(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}}, "phc_nope", "s")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401", rec.Code)
+		}
+	})
+}
+
+func TestPublicClient(t *testing.T) {
+	h := newHarness(t)
+	redirect := "http://127.0.0.1:9999/cb"
+	out := h.register(t, `{"redirect_uris":["`+redirect+`"],"token_endpoint_auth_method":"none"}`)
+	id, _ := out["client_id"].(string)
+	if _, ok := out["client_secret"]; ok {
+		t.Error("a public client must get no secret")
+	}
+	verifier := randomString(32)
+
+	t.Run("client_id alone works", func(t *testing.T) {
+		code := h.fullFlow(t, id, redirect, verifier, "s")
+		rec := h.postToken(url.Values{
+			"grant_type": {"authorization_code"}, "code": {code},
+			"redirect_uri": {redirect}, "code_verifier": {verifier}, "client_id": {id},
+		}, "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("a secret is refused", func(t *testing.T) {
+		code := h.fullFlow(t, id, redirect, verifier, "s")
+		rec := h.postToken(url.Values{
+			"grant_type": {"authorization_code"}, "code": {code},
+			"redirect_uri": {redirect}, "code_verifier": {verifier},
+			"client_id": {id}, "client_secret": {"invented"},
+		}, "", "")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status %d, want 401", rec.Code)
+		}
+	})
+}
+
+// TestRefreshRejectsAnUnboundToken is the guard for the refresh oracle: a
+// token phial never issued through a code or a device grant has no owner, so
+// nobody may spend it here.
+func TestRefreshRejectsAnUnboundToken(t *testing.T) {
+	h := newHarness(t)
+	id, secret, _ := h.registerClient(t)
+	h.up.lastToken = nil
+	rec := h.postToken(url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {"never-seen"},
+	}, id, secret)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want 400", rec.Code)
+	}
+	if got := oauthError(t, rec.Body.Bytes()); got != "invalid_grant" {
+		t.Errorf("error = %q, want invalid_grant", got)
+	}
+	if h.up.lastToken != nil {
+		t.Error("an unbound refresh token reached the upstream")
+	}
+}
+
+func TestRefreshPassesUpstreamErrorThrough(t *testing.T) {
+	h := newHarness(t)
+	id, secret, redirect := h.registerClient(t)
+	verifier := randomString(32)
+	code := h.fullFlow(t, id, redirect, verifier, "s")
+	if rec := h.postToken(url.Values{
+		"grant_type": {"authorization_code"}, "code": {code},
+		"redirect_uri": {redirect}, "code_verifier": {verifier},
+	}, id, secret); rec.Code != http.StatusOK {
+		t.Fatalf("redeem: status %d", rec.Code)
+	}
+	h.up.tokenStatus = http.StatusBadRequest
+	h.up.tokenBody = `{"error":"invalid_grant","error_description":"refresh token expired"}`
+	rec := h.postToken(url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {"upstream-rt"},
+	}, id, secret)
+	// The client has to tell "sign in again" from a server fault, so the
+	// upstream's own status and code are passed through.
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status %d, want the upstream's 400", rec.Code)
+	}
+	if got := oauthError(t, rec.Body.Bytes()); got != "invalid_grant" {
+		t.Errorf("error = %q", got)
+	}
 }

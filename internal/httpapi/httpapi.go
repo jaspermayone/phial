@@ -84,10 +84,6 @@ func New(o Options) (http.Handler, error) {
 			mux.HandleFunc("GET "+oauthproxy.PathCallback, o.Proxy.Callback)
 			mux.HandleFunc("POST "+oauthproxy.PathToken, o.Proxy.Token)
 			mux.HandleFunc("POST "+oauthproxy.PathDevice, o.Proxy.Device)
-			// The hop from the consent form out to the upstream. It needs no
-			// session: it only forwards a browser that already approved, and
-			// it checks the browser cookie.
-			mux.HandleFunc("GET "+oauthproxy.PathContinue, o.Proxy.Continue)
 			// PathConsent is not registered here: it falls through to the UI,
 			// which owns the session, the CSRF token and the templates.
 		} else {
