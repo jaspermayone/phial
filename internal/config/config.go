@@ -58,6 +58,17 @@ type Auth struct {
 	// UILogin is "token" (default) or "oauth": how the browser UI signs in.
 	// "oauth" needs <public_url>/auth/callback registered on the provider.
 	UILogin string `toml:"ui_login"`
+	// ProxyRegistration makes phial its own authorization server for MCP
+	// clients, so that a client can register itself (RFC 7591) even though
+	// the provider cannot. Turn it on for a provider with no dynamic client
+	// registration, such as Authentik; a hosted MCP client cannot sign in at
+	// all without it. It needs <public_url>/oauth/callback registered as a
+	// redirect URI on phial's own client, and client_id in
+	// accepted_audiences. See internal/oauthproxy and docs/oauth.md.
+	//
+	// It is off by default: turning it on changes the discovery documents
+	// that existing clients read, so an upgrade must not switch it silently.
+	ProxyRegistration bool `toml:"proxy_registration"`
 }
 
 // LLM is the model extraction uses. No key disables extraction.
@@ -189,6 +200,9 @@ func load(path string, getenv func(string) string) (*Config, error) {
 			*dst = splitList(v)
 		}
 	}
+	if v := getenv("PHIAL_PROXY_REGISTRATION"); v != "" {
+		c.Auth.ProxyRegistration = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+	}
 
 	if c.Addr == "" {
 		c.Addr = "127.0.0.1:7480"
@@ -250,6 +264,9 @@ func (c *Config) validate() error {
 		if len(c.Auth.Token) < 32 {
 			return errors.New("auth: token mode needs a token of at least 32 characters (PHIAL_TOKEN, PHIAL_TOKEN_FILE or auth.token); make one with `openssl rand -hex 32`")
 		}
+		if c.Auth.ProxyRegistration {
+			return errors.New("auth: proxy_registration needs mode oauth")
+		}
 	case "oauth":
 		if c.Auth.Issuer == "" {
 			return errors.New("auth: oauth mode needs auth.issuer (PHIAL_OAUTH_ISSUER)")
@@ -264,6 +281,9 @@ func (c *Config) validate() error {
 			return errors.New("auth: the UI signs in with a token (ui_login = token), so set a token of at least 32 characters, or set ui_login = oauth")
 		}
 	case "none":
+		if c.Auth.ProxyRegistration {
+			return errors.New("auth: proxy_registration needs mode oauth; with auth off there is nothing to proxy")
+		}
 		host := c.Addr
 		if i := strings.LastIndex(host, ":"); i >= 0 {
 			host = host[:i]

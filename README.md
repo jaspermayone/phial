@@ -29,6 +29,31 @@ claude mcp add --scope user --transport http --client-id <client> --client-secre
   phial https://phial.hogwarts.dev/mcp
 ```
 
+### Clients that have to register themselves
+
+That command works because you can paste a client id. A hosted client cannot: it reads the
+authorization server metadata, looks for a `registration_endpoint` (RFC 7591), and stops when
+there is none. Authentik has no dynamic client registration, so such a client could not sign in
+to phial at all.
+
+`auth.proxy_registration = true` fixes that. phial then becomes the authorization server its
+clients see: it registers each one itself, and runs the code flow against the upstream with its
+own single client and one fixed redirect URI. The upstream never learns that more than one client
+exists, and phial mints no tokens of its own, so the bearer check and introspection are unchanged.
+
+To turn it on:
+
+1. Add `<public_url>/oauth/callback` to the redirect URIs of phial's own client on the provider.
+2. Put `auth.client_id` in `auth.accepted_audiences`. Every proxied token now carries that client
+   id in `aud`, because Authentik ignores the RFC 8707 resource indicator. phial adds this for you
+   at startup; set it in the config too if you pin the audience list elsewhere.
+3. Set `auth.proxy_registration = true` and restart.
+
+It is off by default. Turning it on changes which authorization server the discovery documents
+name, so an upgrade must not switch it silently. Registered clients live in
+`<data_dir>/oauth.db`. Registration is open, as the RFC intends: a registration on its own grants
+nothing, because the user still has to sign in at the provider and pass `auth.allowed_users`.
+
 ## The client
 
 `phial-client` runs on each machine. It logs in with the device-code grant, uploads Claude Code
@@ -120,6 +145,7 @@ The server reads `$PHIAL_CONFIG`, or `~/.config/phial/config.toml`. Environment 
 | `auth.client_secret` | `PHIAL_OAUTH_CLIENT_SECRET` | | its secret (or `client_secret_file`) |
 | `auth.accepted_audiences` | `PHIAL_ACCEPTED_AUDIENCES` | | audiences besides `<public_url>/mcp` |
 | `auth.ui_login` | `PHIAL_UI_LOGIN` | `token` | `token` or `oauth` (needs `<public_url>/auth/callback` registered) |
+| `auth.proxy_registration` | `PHIAL_PROXY_REGISTRATION` | `false` | phial registers MCP clients itself (needs `<public_url>/oauth/callback` registered); see below |
 | `llm.provider` | `PHIAL_LLM_PROVIDER` | `anthropic` | `anthropic` (the Claude API) or `openai` (any OpenAI-compatible endpoint) |
 | `llm.model` | `PHIAL_LLM_MODEL` | | extraction model, e.g. `claude-haiku-5-5`; empty keeps extraction off |
 | `llm.base_url` | `PHIAL_LLM_BASE_URL` | OpenRouter for `openai` | endpoint; optional override for `anthropic` |

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -23,6 +25,7 @@ import (
 	"github.com/jaspermayone/phial/internal/importer"
 	"github.com/jaspermayone/phial/internal/llm"
 	"github.com/jaspermayone/phial/internal/mcpserver"
+	"github.com/jaspermayone/phial/internal/oauthproxy"
 	"github.com/jaspermayone/phial/internal/store"
 	"github.com/jaspermayone/phial/internal/tenant"
 )
@@ -139,7 +142,43 @@ func serve(ctx context.Context) error {
 			Allowed: m.Allowed,
 		}
 	}
-	h, err := httpapi.New(httpapi.Options{Manager: m, Auth: a, OAuth: oa, Mode: cfg.Auth.Mode, Primary: cfg.PrimaryUser, UILogin: cfg.Auth.UILogin})
+	var proxy *oauthproxy.Proxy
+	if oa != nil && cfg.Auth.ProxyRegistration {
+		pdb, err := oauthproxy.Open(filepath.Join(cfg.DataDir, "oauth.db"))
+		if err != nil {
+			return err
+		}
+		defer pdb.Close()
+		// Every proxied token comes from phial's own upstream client, and
+		// Authentik puts that client's id in aud, so phial has to accept it
+		// or it would reject the tokens it just helped issue. The audience
+		// check still holds: no other client's token carries this id.
+		oa.AcceptedAudiences = append(oa.AcceptedAudiences, cfg.Auth.ClientID)
+		// A client now discovers phial as its authorization server, not the
+		// upstream, because only phial's metadata has a registration
+		// endpoint.
+		oa.ProxyIssuer = cfg.PublicURL
+		proxy = &oauthproxy.Proxy{
+			PublicURL: cfg.PublicURL,
+			DB:        pdb,
+			Scopes:    cfg.Auth.RequiredScopes,
+			Resolve: func(ctx context.Context) (oauthproxy.Upstream, error) {
+				e, err := oa.Endpoints(ctx)
+				if err != nil {
+					return oauthproxy.Upstream{}, err
+				}
+				return oauthproxy.Upstream{
+					Authorization: e.Authorization,
+					Token:         e.Token,
+					ClientID:      cfg.Auth.ClientID,
+					ClientSecret:  cfg.Auth.ClientSecret,
+					Scopes:        upstreamScopes(cfg.Auth.RequiredScopes),
+				}, nil
+			},
+		}
+		slog.Info("oauth registration proxy on", "callback", strings.TrimRight(cfg.PublicURL, "/")+oauthproxy.PathCallback)
+	}
+	h, err := httpapi.New(httpapi.Options{Manager: m, Auth: a, OAuth: oa, Mode: cfg.Auth.Mode, Primary: cfg.PrimaryUser, UILogin: cfg.Auth.UILogin, Proxy: proxy})
 	if err != nil {
 		return err
 	}
@@ -160,6 +199,21 @@ func serve(ctx context.Context) error {
 	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shut)
+}
+
+// upstreamScopes is what phial asks the upstream for on a proxied sign-in.
+// openid has to be there or the token carries no subject and phial cannot
+// tell whose memory it is, and offline_access is what makes a refresh token
+// come back, so a client does not send the user through a browser every time
+// the access token ages out.
+func upstreamScopes(required []string) []string {
+	want := []string{"openid", "profile", "offline_access"}
+	for _, s := range required {
+		if !slices.Contains(want, s) {
+			want = append(want, s)
+		}
+	}
+	return want
 }
 
 func importCmd(ctx context.Context, args []string) error {

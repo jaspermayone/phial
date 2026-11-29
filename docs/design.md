@@ -442,6 +442,23 @@ The server also serves a browser UI at `/`, for a person to read and tend the me
   must carry a `sub`, and the `sub` must be allowed. phial publishes RFC 9728 protected-resource
   metadata at `/.well-known/oauth-protected-resource[/mcp]`, so an MCP client finds the
   authorization server from a bare 401.
+- **The registration proxy** (`auth.proxy_registration`, `internal/oauthproxy`). Authentik has no
+  dynamic client registration (RFC 7591), and a hosted MCP client has no step where a person can
+  paste a client id, so it stops at discovery and cannot sign in. With the proxy on, phial is the
+  authorization server its clients see. It serves its own RFC 8414 metadata, with itself as the
+  issuer and a `registration_endpoint`, and the protected-resource document names phial rather
+  than the upstream. `/oauth/register` stores a client; `/oauth/authorize` checks it and sends the
+  user upstream with phial's own client and PKCE pair; `/oauth/callback` trades the upstream code
+  for a token and parks it behind one of phial's codes; `/oauth/token` hands that token over once
+  the client proves the PKCE verifier it committed to, and proxies `refresh_token` upstream.
+
+  The proxy issues no tokens of its own, so the introspection and audience checks above do not
+  change. What it adds, it adds under its own rules: PKCE S256 is required, not optional; a code
+  is single use, lives two minutes and is stored only as a hash; a client secret is stored only as
+  a hash; redirect URIs match exactly, and must be `https` or loopback `http`; and an error is
+  only redirected once the client and its redirect URI are known, never before. Clients and codes
+  live in `<data_dir>/oauth.db`, apart from any tenant's store, because a client belongs to the
+  server and not to a user.
 - One SQLite file per identity and per pool. A view only opens the stores its identity may read.
 - No secret values in phials. The client redacts before upload, and the extractor drops lines that
   match secret patterns.
