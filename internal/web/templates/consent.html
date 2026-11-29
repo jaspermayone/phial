@@ -1,0 +1,37 @@
+{{define "content"}}
+<section class="login">
+  <img src="/static/phial.svg" alt="" width="40" height="40">
+  <h1>Approve this app?</h1>
+  {{with .Data}}
+  <p class="lede">
+    <strong>{{.ClientName}}</strong> asks to read and write your phial memory as
+    <strong>{{$.Who}}</strong>.
+  </p>
+  {{if .SelfRegister}}
+  <p class="error" role="alert">
+    This app registered itself. phial did not vouch for it. Approve it only if you
+    started this sign-in yourself, and only if the address below belongs to the app
+    you expect.
+  </p>
+  {{end}}
+  <dl class="meta">
+    <dt>App</dt>
+    <dd>{{.ClientName}}</dd>
+    <dt>Client id</dt>
+    <dd><code>{{.ClientID}}</code></dd>
+    <dt>Sends you back to</dt>
+    <dd><code>{{.RedirectURI}}</code></dd>
+    <dt>Registered</dt>
+    <dd>{{when .Registered}}</dd>
+  </dl>
+  <form method="post" action="/oauth/consent" class="form">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="rq" value="{{.ID}}">
+    <button type="submit" name="decision" value="approve" class="button primary wide">Approve</button>
+    <button type="submit" name="decision" value="deny" class="button wide">Deny</button>
+  </form>
+  <p class="lede">phial asks this every time an app signs in. There is no way to
+  skip it, because the page is the only place you can see which app is asking.</p>
+  {{end}}
+</section>
+{{end}}

@@ -442,6 +442,47 @@ The server also serves a browser UI at `/`, for a person to read and tend the me
   must carry a `sub`, and the `sub` must be allowed. phial publishes RFC 9728 protected-resource
   metadata at `/.well-known/oauth-protected-resource[/mcp]`, so an MCP client finds the
   authorization server from a bare 401.
+- **The registration proxy** (`auth.proxy_registration`, `internal/oauthproxy`). Authentik has no
+  dynamic client registration (RFC 7591), and a hosted MCP client has no step where a person can
+  paste a client id, so it stops at discovery and cannot sign in. With the proxy on, phial is the
+  authorization server its clients see. It serves its own RFC 8414 metadata, with itself as the
+  issuer and a `registration_endpoint`, and the protected-resource document names phial rather
+  than the upstream. `/oauth/register` stores a client; `/oauth/authorize` checks it and sends the
+  user upstream with phial's own client and PKCE pair; `/oauth/callback` trades the upstream code
+  for a token and parks it behind one of phial's codes; `/oauth/token` hands that token over once
+  the client proves the PKCE verifier it committed to, and proxies `refresh_token` upstream.
+
+  **Consent is the load-bearing part.** Proxying hides the downstream client from the upstream, so
+  the upstream's consent screen can no longer name who is asking: it sees one already-trusted
+  client every time. phial therefore owns the decision. `/oauth/authorize` only records the
+  request and sends the browser to `/oauth/consent`, which needs a UI session and a CSRF token and
+  names the client, its id and its redirect URI. Only an approved request is sent upstream, the
+  approving browser is pinned with a cookie, and `Callback` refuses the sign-in unless the subject
+  the upstream returns is both the subject that approved and allowed by `auth.allowed_users`.
+  Without that, open registration would be an account-takeover path: register a client pointing at
+  your own address, send the user one link, and take the tokens their sign-in produces.
+
+  Consent has no exemptions. There is no remembered approval and no client that skips the page:
+  two earlier designs had both, and the council review found that each one re-opened the hole.
+  The browser is pinned when the request is created rather than when it is approved, so a handle
+  made anywhere else cannot be approved in the user's browser. That is what stopped a local
+  process from building its own consent URL and opening it with `xdg-open`.
+
+  A first-party client, meaning `auth.client_id` and the ids in `auth.first_party_clients`, is
+  seeded at startup and treated as configured rather than self-registered. That buys it exactly
+  two things: a consent page without the self-registered warning, and a loopback redirect URI it
+  could not register ahead of time. It authenticates like any other client, and the device grant
+  it may use runs the same subject and `allowed_users` checks as the code flow. The list is not
+  `accepted_audiences`, which answers a different question and must grant no client privileges.
+
+  The proxy issues no tokens of its own, so the introspection and audience checks above do not
+  change. What it adds, it adds under its own rules: PKCE S256 is required, not optional; a code
+  is single use, lives two minutes and is stored only as a hash; a client secret is stored only as
+  a hash; a refresh token is bound by hash to the client that received it, so no other client can
+  spend one it found; redirect URIs match exactly; and an error is only redirected once the client
+  and its redirect URI are known, never before. Clients, approvals and codes live in
+  `<data_dir>/oauth.db`, apart from any tenant's store, because a client belongs to the server and
+  not to a user.
 - One SQLite file per identity and per pool. A view only opens the stores its identity may read.
 - No secret values in phials. The client redacts before upload, and the extractor drops lines that
   match secret patterns.

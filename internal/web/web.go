@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jaspermayone/phial/internal/auth"
+	"github.com/jaspermayone/phial/internal/oauthproxy"
 	"github.com/jaspermayone/phial/internal/render"
 	"github.com/jaspermayone/phial/internal/store"
 	"github.com/jaspermayone/phial/internal/tenant"
@@ -37,6 +38,10 @@ type Options struct {
 	OAuth   *auth.OAuth // for ui_login = oauth
 	Primary string      // identity for token sign-ins
 	UILogin string      // token | oauth
+	// Proxy serves the OAuth registration proxy, nil unless it is on. The
+	// consent page lives here rather than in that package because it needs a
+	// signed-in session, a CSRF token and these templates.
+	Proxy *oauthproxy.Proxy
 }
 
 // UI serves the web pages.
@@ -105,6 +110,10 @@ func New(o Options) (*UI, error) {
 	u.mux.HandleFunc("GET /login/oauth", u.loginOAuth)
 	u.mux.HandleFunc("GET /auth/callback", u.callback)
 	u.mux.HandleFunc("POST /logout", u.session(u.logout))
+	if o.Proxy != nil {
+		u.mux.HandleFunc("GET "+oauthproxy.PathConsent, u.session(u.consentPage))
+		u.mux.HandleFunc("POST "+oauthproxy.PathConsent, u.session(u.consent))
+	}
 	u.mux.HandleFunc("GET /{$}", u.session(u.home))
 	u.mux.HandleFunc("GET /search", u.session(u.search))
 	u.mux.HandleFunc("GET /low", u.session(u.low))
@@ -124,7 +133,7 @@ func New(o Options) (*UI, error) {
 // ServeHTTP adds security headers and routes.
 func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	h.Set("Content-Security-Policy", csp+" form-action 'self'")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "same-origin")
 	h.Set("X-Frame-Options", "DENY")
@@ -633,3 +642,62 @@ func (u *UI) supersede(w http.ResponseWriter, r *http.Request, s *auth.Session, 
 	}
 	back(w, r, "/p/"+p.ID, "Superseded. The old text is kept as history.")
 }
+
+// ---- the OAuth consent page ----
+
+// consentPage shows a waiting authorization request so the user can approve
+// the app by name.
+//
+// The proxy makes every client look like phial to the upstream, so the
+// upstream can no longer ask this question: it sees one already-trusted
+// client every time. phial has to ask it here instead, on every sign-in,
+// for every client. It renders only: approval happens on the POST below,
+// which the session wrapper holds to a CSRF token. An earlier version
+// approved straight from this GET for a remembered client, which a bare
+// image tag could fire.
+func (u *UI) consentPage(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
+	req, err := u.o.Proxy.ConsentRequestFor(w, r, r.URL.Query().Get("rq"))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		u.show(w, r, s, v, "error", page{Title: "Sign-in expired",
+			Error: "This sign-in request is unknown, has expired, or was started in a different browser. Start again from the app."})
+		return
+	}
+	// form-action is enforced against the policy of the document holding the
+	// form, and this form answers off-origin: Approve goes to the provider,
+	// Deny to the client's own redirect URI. A 3xx response's own CSP is
+	// never installed as a policy, so widening it there did nothing and
+	// Firefox cancelled both buttons. Omitting the directive on this one
+	// page is what actually works: default-src 'none' does not cover
+	// form-action, and the session, the CSRF token and base-uri 'none'
+	// carry the defence it would have added.
+	w.Header().Set("Content-Security-Policy", csp)
+	u.show(w, r, s, v, "consent", page{Title: "Approve this app?", Data: req})
+}
+
+// consent records the decision. The session wrapper has already checked the
+// CSRF token, so a cross-site POST cannot approve an app.
+func (u *UI) consent(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
+	id := r.PostFormValue("rq")
+	if r.PostFormValue("decision") != "approve" {
+		if to := u.o.Proxy.Deny(w, r, id); to != "" {
+			http.Redirect(w, r, to, http.StatusSeeOther)
+			return
+		}
+		u.show(w, r, s, v, "error", page{Title: "Refused", Error: "The app was refused."})
+		return
+	}
+	to, err := u.o.Proxy.Approve(w, r, id, s.Subject)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		u.show(w, r, s, v, "error", page{Title: "Sign-in failed", Error: err.Error()})
+		return
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
+}
+
+// csp is every directive except form-action. Every page adds form-action
+// 'self'; the consent page leaves it off, because its form legitimately
+// answers to the provider and to the client's redirect URI, and a browser
+// enforces the directive from that document's own policy.
+const csp = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none';"

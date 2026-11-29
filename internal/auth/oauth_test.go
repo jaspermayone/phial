@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -72,13 +73,85 @@ func TestAuthServerMetadataURL(t *testing.T) {
 	}
 }
 
-func TestAuthServerMetadataRedirect(t *testing.T) {
-	o := &OAuth{Issuer: "https://a.hogwarts.dev/application/o/lard/"}
+// TestAuthServerMetadataRedirectsWhereDiscoveryFoundIt pins the redirect to
+// the location the document was really read from. Authentik serves its
+// metadata only under the issuer's own path and answers 404 at the RFC 8414
+// path, so a URL derived from the issuer sent every client to a 404.
+func TestAuthServerMetadataRedirectsWhereDiscoveryFoundIt(t *testing.T) {
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.URL.Path)
+		if r.URL.Path == "/application/o/lard/.well-known/openid-configuration" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issuer":"` + "http://" + r.Host + `/application/o/lard/","token_endpoint":"http://` + r.Host + `/application/o/token/"}`))
+			return
+		}
+		http.NotFound(w, r) // every other candidate, as Authentik does
+	}))
+	defer srv.Close()
+
+	o := &OAuth{Issuer: srv.URL + "/application/o/lard", HTTP: srv.Client()}
 	w := httptest.NewRecorder()
 	o.AuthServerMetadata(w, httptest.NewRequest("GET", PathAuthServer, nil))
-	want := "https://a.hogwarts.dev/.well-known/oauth-authorization-server/application/o/lard/"
+	want := srv.URL + "/application/o/lard/.well-known/openid-configuration"
 	if w.Code != http.StatusFound || w.Header().Get("Location") != want {
 		t.Fatalf("redirect = %d %q, want 302 %q", w.Code, w.Header().Get("Location"), want)
+	}
+	if len(asked) == 0 {
+		t.Fatal("discovery made no request")
+	}
+}
+
+// TestAuthServerMetadataFallsBackWhenDiscoveryFails keeps the old derived
+// URL as the answer when the provider cannot be reached, so an outage does
+// not turn this endpoint into a 404.
+func TestAuthServerMetadataFallsBackWhenDiscoveryFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	o := &OAuth{Issuer: srv.URL + "/application/o/lard", HTTP: srv.Client()}
+	w := httptest.NewRecorder()
+	o.AuthServerMetadata(w, httptest.NewRequest("GET", PathAuthServer, nil))
+	want := authServerMetadataURL(o.Issuer)
+	if w.Code != http.StatusFound || w.Header().Get("Location") != want {
+		t.Fatalf("redirect = %d %q, want 302 %q", w.Code, w.Header().Get("Location"), want)
+	}
+}
+
+// TestProtectedResourceNamesTheProxyWhenItIsOn checks the one field that
+// decides which authorization server a client discovers. With the proxy on
+// it has to be phial, because only phial's own metadata carries a
+// registration endpoint; the upstream's does not.
+func TestProtectedResourceNamesTheProxyWhenItIsOn(t *testing.T) {
+	read := func(o *OAuth) []string {
+		w := httptest.NewRecorder()
+		o.ProtectedResourceMetadata(w, httptest.NewRequest("GET", PathProtectedResource+"/mcp", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		var doc struct {
+			Resource string   `json:"resource"`
+			Servers  []string `json:"authorization_servers"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.Resource != "https://phial.example/mcp" {
+			t.Errorf("resource = %q", doc.Resource)
+		}
+		return doc.Servers
+	}
+
+	off := &OAuth{Issuer: "https://a.example/application/o/lard", PublicURL: "https://phial.example"}
+	if got := read(off); len(got) != 1 || got[0] != "https://a.example/application/o/lard" {
+		t.Errorf("with the proxy off, authorization_servers = %v, want the upstream", got)
+	}
+
+	on := &OAuth{Issuer: "https://a.example/application/o/lard", PublicURL: "https://phial.example", ProxyIssuer: "https://phial.example/"}
+	if got := read(on); len(got) != 1 || got[0] != "https://phial.example" {
+		t.Errorf("with the proxy on, authorization_servers = %v, want phial itself", got)
 	}
 }
 

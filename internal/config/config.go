@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,6 +60,31 @@ type Auth struct {
 	// UILogin is "token" (default) or "oauth": how the browser UI signs in.
 	// "oauth" needs <public_url>/auth/callback registered on the provider.
 	UILogin string `toml:"ui_login"`
+	// ProxyRegistration makes phial its own authorization server for MCP
+	// clients, so that a client can register itself (RFC 7591) even though
+	// the provider cannot. Turn it on for a provider with no dynamic client
+	// registration, such as Authentik; a hosted MCP client cannot sign in at
+	// all without it. It needs <public_url>/oauth/callback registered as a
+	// redirect URI on phial's own client, and client_id in
+	// accepted_audiences. See internal/oauthproxy and the README.
+	//
+	// A self-registered client reaches the provider only after the user
+	// approves it by name on phial's consent page.
+	//
+	// It is off by default: turning it on changes the discovery documents
+	// that existing clients read, so an upgrade must not switch it silently.
+	ProxyRegistration bool `toml:"proxy_registration"`
+	// FirstPartyClients are upstream client ids the operator owns, such as
+	// the public client Claude Code and phial-client are configured with.
+	// They get a consent page without the self-registered warning, a
+	// loopback redirect URI they could not register first, and the device
+	// grant. They still authenticate, and they are never approved silently.
+	// client_id is always included.
+	//
+	// This is deliberately not accepted_audiences: that answers "whose
+	// tokens do I accept", which is a different question, and an audience
+	// listed there must not gain client privileges.
+	FirstPartyClients []string `toml:"first_party_clients"`
 }
 
 // LLM is the model extraction uses. No key disables extraction.
@@ -181,13 +208,25 @@ func load(path string, getenv func(string) string) (*Config, error) {
 		}
 	}
 	for env, dst := range map[string]*[]string{
-		"PHIAL_ALLOWED_USERS":      &c.Auth.AllowedUsers,
-		"PHIAL_ACCEPTED_AUDIENCES": &c.Auth.AcceptedAudiences,
-		"PHIAL_REQUIRED_SCOPES":    &c.Auth.RequiredScopes,
+		"PHIAL_ALLOWED_USERS":       &c.Auth.AllowedUsers,
+		"PHIAL_ACCEPTED_AUDIENCES":  &c.Auth.AcceptedAudiences,
+		"PHIAL_REQUIRED_SCOPES":     &c.Auth.RequiredScopes,
+		"PHIAL_FIRST_PARTY_CLIENTS": &c.Auth.FirstPartyClients,
 	} {
 		if v := getenv(env); v != "" {
 			*dst = splitList(v)
 		}
+	}
+	// A value that does not parse is an error, not a quiet false: an
+	// unreadable PHIAL_PROXY_REGISTRATION would otherwise override a
+	// proxy_registration = true in the file and turn the proxy off without
+	// saying so.
+	if v := getenv("PHIAL_PROXY_REGISTRATION"); v != "" {
+		b, err := parseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("PHIAL_PROXY_REGISTRATION: %w", err)
+		}
+		c.Auth.ProxyRegistration = b
 	}
 
 	if c.Addr == "" {
@@ -244,11 +283,32 @@ func splitList(s string) []string {
 	return out
 }
 
+// parseBool reads a boolean env var. It accepts what strconv.ParseBool does
+// plus "yes" and "no", which an earlier version took, so a value that worked
+// before does not become a startup error. Anything else is an error rather
+// than a quiet false.
+func parseBool(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "yes", "y", "on":
+		return true, nil
+	case "no", "n", "off":
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("%q is not a boolean (true, false, yes, no, 1, 0)", v)
+	}
+	return b, nil
+}
+
 func (c *Config) validate() error {
 	switch c.Auth.Mode {
 	case "token":
 		if len(c.Auth.Token) < 32 {
 			return errors.New("auth: token mode needs a token of at least 32 characters (PHIAL_TOKEN, PHIAL_TOKEN_FILE or auth.token); make one with `openssl rand -hex 32`")
+		}
+		if c.Auth.ProxyRegistration {
+			return errors.New("auth: proxy_registration needs mode oauth")
 		}
 	case "oauth":
 		if c.Auth.Issuer == "" {
@@ -263,7 +323,20 @@ func (c *Config) validate() error {
 		if c.Auth.UILogin == "token" && len(c.Auth.Token) < 32 {
 			return errors.New("auth: the UI signs in with a token (ui_login = token), so set a token of at least 32 characters, or set ui_login = oauth")
 		}
+		// The consent page approves as the UI session's subject, and the
+		// callback holds the provider's sub to it. A token sign-in acts as
+		// primary_user, which is a configured string and almost never the
+		// provider's sub, so every proxied sign-in would fail after consent
+		// with a message that blames the user. The earlier version of this
+		// check only fired when allowed_users excluded primary_user, which
+		// is a different and much rarer mistake.
+		if c.Auth.ProxyRegistration && c.Auth.UILogin != "oauth" {
+			return errors.New("auth: proxy_registration needs ui_login = oauth; the consent page approves as the signed-in subject, and a token sign-in acts as primary_user, which the provider's sub will not match")
+		}
 	case "none":
+		if c.Auth.ProxyRegistration {
+			return errors.New("auth: proxy_registration needs mode oauth; with auth off there is nothing to proxy")
+		}
 		host := c.Addr
 		if i := strings.LastIndex(host, ":"); i >= 0 {
 			host = host[:i]

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jaspermayone/phial/internal/auth"
 	"github.com/jaspermayone/phial/internal/mcpserver"
+	"github.com/jaspermayone/phial/internal/oauthproxy"
 	"github.com/jaspermayone/phial/internal/store"
 	"github.com/jaspermayone/phial/internal/tenant"
 	"github.com/jaspermayone/phial/internal/web"
@@ -25,11 +26,15 @@ type Options struct {
 	Mode    string      // token | oauth | none
 	Primary string      // identity for token and none modes
 	UILogin string      // token | oauth
+	// Proxy is nil unless auth.proxy_registration is on. When it is set,
+	// phial is its own authorization server for MCP clients and serves the
+	// registration, authorization and token endpoints itself.
+	Proxy *oauthproxy.Proxy
 }
 
 // New builds the root handler.
 func New(o Options) (http.Handler, error) {
-	ui, err := web.New(web.Options{Manager: o.Manager, Auth: o.Auth, OAuth: o.OAuth, Primary: o.Primary, UILogin: o.UILogin})
+	ui, err := web.New(web.Options{Manager: o.Manager, Auth: o.Auth, OAuth: o.OAuth, Primary: o.Primary, UILogin: o.UILogin, Proxy: o.Proxy})
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +66,29 @@ func New(o Options) (http.Handler, error) {
 	if o.OAuth != nil {
 		mux.HandleFunc("GET "+auth.PathProtectedResource, o.OAuth.ProtectedResourceMetadata)
 		mux.HandleFunc("GET "+auth.PathProtectedResource+"/", o.OAuth.ProtectedResourceMetadata)
-		mux.HandleFunc("GET "+auth.PathAuthServer, o.OAuth.AuthServerMetadata)
+		if o.Proxy != nil {
+			// phial is the authorization server now, so it serves its own
+			// metadata here in place of the redirect to the upstream. The
+			// path with the resource appended is served too: a client that
+			// builds the metadata URL from the resource (<base>/mcp) rather
+			// than from the issuer asks for that one.
+			mux.HandleFunc("GET "+auth.PathAuthServer, o.Proxy.Metadata)
+			mux.HandleFunc("GET "+auth.PathAuthServer+"/", o.Proxy.Metadata)
+			// phial-client's own refresh path reads the OIDC document from
+			// whatever issuer it discovered, which is now phial. Serving the
+			// same metadata there keeps that client working; without it a
+			// login succeeds and every later refresh gets the UI's 404.
+			mux.HandleFunc("GET /.well-known/openid-configuration", o.Proxy.Metadata)
+			mux.HandleFunc("POST "+oauthproxy.PathRegister, o.Proxy.Register)
+			mux.HandleFunc("GET "+oauthproxy.PathAuthorize, o.Proxy.Authorize)
+			mux.HandleFunc("GET "+oauthproxy.PathCallback, o.Proxy.Callback)
+			mux.HandleFunc("POST "+oauthproxy.PathToken, o.Proxy.Token)
+			mux.HandleFunc("POST "+oauthproxy.PathDevice, o.Proxy.Device)
+			// PathConsent is not registered here: it falls through to the UI,
+			// which owns the session, the CSRF token and the templates.
+		} else {
+			mux.HandleFunc("GET "+auth.PathAuthServer, o.OAuth.AuthServerMetadata)
+		}
 	}
 	mux.Handle("/mcp", guard(mcpserver.HTTPHandler(resolve, o.Mode != "none")))
 	mux.Handle("/api/", guard(api(resolve)))
