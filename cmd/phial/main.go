@@ -161,10 +161,12 @@ func serve(ctx context.Context) error {
 		// The operator's own upstream client ids keep working as they did:
 		// a client configured with a pasted id now reaches phial's
 		// /oauth/authorize instead of the upstream's, so phial has to know
-		// those ids or every such client would get "not registered". They
-		// are first-party, so they skip the consent page and may use the
-		// device grant that phial-client signs in with.
-		firstParty := append([]string{cfg.Auth.ClientID}, cfg.Auth.AcceptedAudiences...)
+		// those ids or every such client would get "not registered".
+		//
+		// This list is auth.first_party_clients, not accepted_audiences.
+		// The audience list answers "whose tokens do I accept", and an id
+		// there must not thereby become a client phial treats as its own.
+		firstParty := append([]string{cfg.Auth.ClientID}, cfg.Auth.FirstPartyClients...)
 		if err := pdb.SeedFirstParty(context.Background(), firstParty); err != nil {
 			return err
 		}

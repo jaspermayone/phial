@@ -13,12 +13,25 @@
 //
 // Taking the flow over means taking the authorization decision over with it.
 // To the upstream every proxied sign-in is the same already-trusted client,
-// so the upstream has nothing new to ask the user about. phial therefore has
-// to ask: a self-registered client reaches the upstream only after the user
-// approves it by name on phial's own consent page, and the subject that
-// approved it must be the subject the upstream then returns. Without that
-// step, anyone could register a client, send the user one link, and collect
-// the user's tokens at their own redirect URI.
+// so the upstream has nothing new to ask the user about. phial therefore
+// asks, every time, with no exceptions:
+//
+//   - Every authorization reaches the upstream only after the user approves
+//     it on phial's consent page, by POST, with a CSRF token. There is no
+//     "do not ask again", and no client skips the page. Two earlier attempts
+//     at this added exemptions to save a click, and each one re-opened the
+//     hole the page exists to close.
+//   - The browser is pinned when the request is created, not when it is
+//     approved, so a request made anywhere else cannot be approved in the
+//     user's browser.
+//   - The subject that approved has to be the subject the upstream signs in,
+//     and has to pass auth.allowed_users.
+//
+// A first-party client, meaning auth.client_id and auth.first_party_clients,
+// gets exactly one thing: a consent page without the "this app registered
+// itself" warning, and permission to use a loopback redirect URI it could
+// not register ahead of time. It authenticates like any other client and it
+// is never approved silently.
 //
 // The proxy mints no access tokens. /oauth/token returns the upstream's own
 // token response, so phial's bearer check and its introspection call are
@@ -36,6 +49,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -49,6 +63,7 @@ var (
 	ErrNoCode    = errors.New("unknown or expired code")
 	ErrNoState   = errors.New("unknown or expired authorization")
 	ErrNoRequest = errors.New("unknown or expired authorization request")
+	ErrNotYours  = errors.New("this authorization was started in another browser")
 )
 
 // Token endpoint authentication methods the proxy supports. A client that
@@ -66,16 +81,24 @@ const (
 	pendingTTL = 15 * time.Minute
 	// codeTTL is one redirect hop, then straight to /oauth/token.
 	codeTTL = 2 * time.Minute
-	// idleClientTTL drops a self-registered client that never completed an
-	// authorization. Without it the open registration endpoint fills the
-	// table once and refuses every later registration for good.
+	// idleClientTTL drops a self-registered client that never signed anyone
+	// in. Without it the open registration endpoint fills the table once and
+	// refuses every later registration.
 	idleClientTTL = 30 * 24 * time.Hour
+	// bindingTTL bounds how long a refresh-token binding is kept. A refresh
+	// token does not outlive an upstream session by much, and the table
+	// would otherwise grow for ever.
+	bindingTTL = 90 * 24 * time.Hour
 )
 
-// schema is created in full on open. This database holds no durable user
-// data: clients can be registered again, and codes live for two minutes, so
-// it needs none of the versioned migrations that a tenant's store has.
+// schemaVersion is bumped whenever the tables change. This database holds no
+// durable user data: a client can register again and a code lives two
+// minutes, so an older file is rebuilt rather than migrated. Without the
+// check, an older file made the server fail to start on an unknown column.
+const schemaVersion = 2
+
 const schema = `
+CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS clients (
   client_id     TEXT PRIMARY KEY,
   secret_hash   TEXT NOT NULL DEFAULT '',
@@ -97,14 +120,9 @@ CREATE TABLE IF NOT EXISTS pending (
   scope        TEXT NOT NULL,
   verifier     TEXT NOT NULL,
   subject      TEXT NOT NULL DEFAULT '',
-  browser      TEXT NOT NULL DEFAULT '',
+  browser      TEXT NOT NULL,
+  upstream     TEXT NOT NULL DEFAULT '',
   expires_at   INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS approvals (
-  subject    TEXT NOT NULL,
-  client_id  TEXT NOT NULL,
-  granted_at INTEGER NOT NULL,
-  PRIMARY KEY (subject, client_id)
 );
 CREATE TABLE IF NOT EXISTS codes (
   code_hash    TEXT PRIMARY KEY,
@@ -124,6 +142,16 @@ CREATE TABLE IF NOT EXISTS refresh_bindings (
 CREATE INDEX IF NOT EXISTS pending_expiry ON pending (expires_at);
 CREATE INDEX IF NOT EXISTS codes_expiry ON codes (expires_at);
 CREATE INDEX IF NOT EXISTS clients_idle ON clients (first_party, used_at, created_at);
+`
+
+// dropAll rebuilds the file when its schema is from an older version.
+const dropAll = `
+DROP TABLE IF EXISTS approvals;
+DROP TABLE IF EXISTS refresh_bindings;
+DROP TABLE IF EXISTS codes;
+DROP TABLE IF EXISTS pending;
+DROP TABLE IF EXISTS clients;
+DROP TABLE IF EXISTS schema_version;
 `
 
 // DB is the proxy's own SQLite database. It is separate from a tenant's
@@ -150,11 +178,37 @@ func Open(path string) (*DB, error) {
 	// goroutines off SQLITE_BUSY.
 	sdb.SetMaxOpenConns(1)
 	d := &DB{db: sdb, Now: func() time.Time { return time.Now().UTC() }}
-	if _, err := sdb.Exec(schema); err != nil {
+	if err := d.migrate(); err != nil {
 		sdb.Close()
-		return nil, fmt.Errorf("oauthproxy schema: %w", err)
+		return nil, err
 	}
 	return d, nil
+}
+
+func (d *DB) migrate() error {
+	var have int
+	// A missing table means a new file, which reads as version 0.
+	_ = d.db.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&have)
+	if have != 0 && have != schemaVersion {
+		slog.Warn("oauthproxy: rebuilding the client database for a new schema; clients will register again",
+			"had", have, "want", schemaVersion)
+		if _, err := d.db.Exec(dropAll); err != nil {
+			return fmt.Errorf("oauthproxy rebuild: %w", err)
+		}
+		have = 0
+	}
+	if _, err := d.db.Exec(schema); err != nil {
+		return fmt.Errorf("oauthproxy schema: %w", err)
+	}
+	if have == 0 {
+		if _, err := d.db.Exec(`DELETE FROM schema_version`); err != nil {
+			return err
+		}
+		if _, err := d.db.Exec(`INSERT INTO schema_version (version) VALUES (?)`, schemaVersion); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the database.
@@ -167,11 +221,11 @@ type Client struct {
 	RedirectURIs []string
 	AuthMethod   string
 	Scope        string
-	// FirstParty marks a client the operator configured, not one that
-	// registered itself: the upstream client ids in auth.client_id and
-	// auth.accepted_audiences. They skip the consent page, may use loopback
-	// redirect URIs they did not register, and may use the device grant,
-	// because the operator already vouched for them.
+	// FirstParty marks a client the operator configured: auth.client_id and
+	// auth.first_party_clients. It buys two things and no more: a consent
+	// page without the self-registered warning, and a loopback redirect URI
+	// it could not register ahead of time. It does not skip consent and it
+	// does not skip client authentication.
 	FirstParty bool
 	Created    time.Time
 
@@ -181,8 +235,8 @@ type Client struct {
 // Public reports whether the client keeps no secret and is held to PKCE.
 func (c *Client) Public() bool { return c.AuthMethod == AuthNone }
 
-// CheckSecret compares a presented secret in constant time. A public client
-// accepts no secret at all, so a secret sent for one is always wrong.
+// CheckSecret compares a presented secret in constant time. A client with no
+// stored secret accepts none, so a secret sent for one is always wrong.
 func (c *Client) CheckSecret(secret string) bool {
 	if c.secretHash == "" {
 		return false
@@ -194,9 +248,10 @@ func (c *Client) CheckSecret(secret string) bool {
 // comparison is exact: a prefix or wildcard match would let an attacker who
 // registers one path collect a code at another.
 //
-// A first-party client also gets any loopback URI, because the operator's
-// own clients (Claude Code, phial-client) pick a port at run time and have
-// no way to register it first.
+// A first-party client also gets a loopback URI, because the operator's own
+// clients (Claude Code, phial-client) pick a port at run time and cannot
+// register it first. That is safe only because the consent page names the
+// exact address before anything is approved.
 func (c *Client) AllowsRedirect(uri string) bool {
 	for _, u := range c.RedirectURIs {
 		if u == uri {
@@ -234,19 +289,18 @@ func (d *DB) CreateClient(ctx context.Context, c *Client, secret string) error {
 	return nil
 }
 
-// SeedFirstParty records the operator's own upstream client ids as
-// first-party clients, so that a client configured with a pasted id keeps
-// working once the proxy starts answering /oauth/authorize for it. It is
-// idempotent: an id already present is left as it is.
+// SeedFirstParty records the operator's own client ids and clears the mark
+// from any id that is no longer configured, so removing one from the config
+// and redeploying actually takes its privileges away.
 func (d *DB) SeedFirstParty(ctx context.Context, ids []string) error {
 	now := d.Now().Unix()
+	keep := make([]any, 0, len(ids))
 	for _, id := range ids {
 		if id == "" {
 			continue
 		}
 		// A first-party client authenticates with whatever the upstream
-		// expects, so the proxy holds it to no secret of its own and relies
-		// on the upstream to reject a wrong one.
+		// expects; phial stores no secret of its own for it.
 		_, err := d.db.ExecContext(ctx,
 			`INSERT INTO clients (client_id, secret_hash, name, redirect_uris, auth_method, scope, first_party, created_at)
 			 VALUES (?, '', ?, '[]', ?, '', 1, ?)
@@ -255,8 +309,25 @@ func (d *DB) SeedFirstParty(ctx context.Context, ids []string) error {
 		if err != nil {
 			return fmt.Errorf("seed first-party client %q: %w", id, err)
 		}
+		keep = append(keep, id)
+	}
+	q := `UPDATE clients SET first_party = 0 WHERE first_party = 1`
+	if len(keep) > 0 {
+		q += ` AND client_id NOT IN (?` + strings_Repeat(`, ?`, len(keep)-1) + `)`
+	}
+	if _, err := d.db.ExecContext(ctx, q, keep...); err != nil {
+		return fmt.Errorf("clear stale first-party marks: %w", err)
 	}
 	return nil
+}
+
+// strings_Repeat avoids importing strings for one placeholder list.
+func strings_Repeat(s string, n int) string {
+	out := ""
+	for range n {
+		out += s
+	}
+	return out
 }
 
 // Client returns a registered client, or ErrNoClient.
@@ -283,8 +354,8 @@ func (d *DB) Client(ctx context.Context, id string) (*Client, error) {
 	return &c, nil
 }
 
-// touchClient records that a client reached the upstream, which keeps it
-// clear of the idle sweep.
+// touchClient records that a client got as far as an approval, which keeps
+// it clear of the idle sweep and of eviction while a sign-in is in flight.
 func (d *DB) touchClient(ctx context.Context, id string) {
 	_, _ = d.db.ExecContext(ctx, `UPDATE clients SET used_at = ? WHERE client_id = ?`, d.Now().Unix(), id)
 }
@@ -297,8 +368,8 @@ func (d *DB) CountClients(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// EvictIdleClients drops self-registered clients that never completed an
-// authorization and are older than idleClientTTL, and reports how many went.
+// EvictIdleClients drops self-registered clients that never reached an
+// approval and are older than idleClientTTL.
 func (d *DB) EvictIdleClients(ctx context.Context) (int64, error) {
 	cutoff := d.Now().Add(-idleClientTTL).Unix()
 	res, err := d.db.ExecContext(ctx,
@@ -310,24 +381,34 @@ func (d *DB) EvictIdleClients(ctx context.Context) (int64, error) {
 }
 
 // EvictOldestClient drops the least recently useful self-registered client,
-// so a full table refuses no one for good.
+// so a full table refuses no one for good. A client with an authorization in
+// flight is never chosen: a registration flood would otherwise push a real
+// user's client out from under their own sign-in.
 func (d *DB) EvictOldestClient(ctx context.Context) (string, error) {
 	var id string
 	err := d.db.QueryRowContext(ctx,
 		`DELETE FROM clients WHERE client_id = (
-		   SELECT client_id FROM clients WHERE first_party = 0
-		   ORDER BY used_at ASC, created_at ASC LIMIT 1
-		 ) RETURNING client_id`).Scan(&id)
+		   SELECT c.client_id FROM clients c
+		   WHERE c.first_party = 0
+		     AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.client_id = c.client_id AND p.expires_at >= ?)
+		   ORDER BY c.used_at ASC, c.created_at ASC LIMIT 1
+		 ) RETURNING client_id`, d.Now().Unix()).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
-	return id, err
+	if err != nil {
+		return "", err
+	}
+	// Leave no bindings behind pointing at an id that no longer exists.
+	_, _ = d.db.ExecContext(ctx, `DELETE FROM refresh_bindings WHERE client_id = ?`, id)
+	return id, nil
 }
 
 // Pending is one authorization, in one of two phases. /oauth/authorize
 // creates it with no State and no Subject: a request waiting for the user to
-// approve it. Approve fills both in and it becomes an authorization in
-// flight toward the upstream.
+// approve it, already pinned to the browser that started it. Approve fills
+// in the state, the subject and the upstream URL, and it becomes an
+// authorization in flight.
 type Pending struct {
 	ID          string // the consent handle, in the browser's URL
 	State       string // the upstream state, set at approval
@@ -338,19 +419,25 @@ type Pending struct {
 	Scope       string
 	Verifier    string // phial's PKCE verifier toward the upstream
 	Subject     string // who approved it, set at approval
-	Browser     string // hash of the approving browser's cookie
+	Browser     string // hash of the browser cookie, set when it was created
+	Upstream    string // where to send the browser once approved
 	Expires     time.Time
 }
 
-// PutRequest stores an authorization that is waiting for consent and returns
-// its handle.
+// PutRequest stores an authorization waiting for consent and returns its
+// handle. Browser must be the hash of the cookie given to the browser that
+// made the request: without it, a handle made elsewhere could be approved in
+// the user's browser.
 func (d *DB) PutRequest(ctx context.Context, p Pending) (string, error) {
+	if p.Browser == "" {
+		return "", errors.New("an authorization request needs a browser binding")
+	}
 	d.prune(ctx)
 	id := randomString(24)
 	_, err := d.db.ExecContext(ctx,
-		`INSERT INTO pending (id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, expires_at)
-		 VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
-		id, p.ClientID, p.RedirectURI, p.ClientState, p.Challenge, p.Scope, p.Verifier,
+		`INSERT INTO pending (id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, browser, expires_at)
+		 VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, p.ClientID, p.RedirectURI, p.ClientState, p.Challenge, p.Scope, p.Verifier, p.Browser,
 		d.Now().Add(requestTTL).Unix())
 	if err != nil {
 		return "", err
@@ -358,16 +445,17 @@ func (d *DB) PutRequest(ctx context.Context, p Pending) (string, error) {
 	return id, nil
 }
 
-// Request reads an unapproved request by its handle without consuming it, so
-// the consent page can be reloaded.
-func (d *DB) Request(ctx context.Context, id string) (Pending, error) {
+// Request reads an unapproved request by its handle, for the browser that
+// created it. A mismatched browser gets ErrNotYours.
+func (d *DB) Request(ctx context.Context, id, browser string) (Pending, error) {
 	var p Pending
 	var state sql.NullString
 	var exp int64
 	err := d.db.QueryRowContext(ctx,
-		`SELECT id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, expires_at
+		`SELECT id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, browser, expires_at
 		 FROM pending WHERE id = ?`, id).
-		Scan(&p.ID, &state, &p.ClientID, &p.RedirectURI, &p.ClientState, &p.Challenge, &p.Scope, &p.Verifier, &exp)
+		Scan(&p.ID, &state, &p.ClientID, &p.RedirectURI, &p.ClientState, &p.Challenge, &p.Scope,
+			&p.Verifier, &p.Browser, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Pending{}, ErrNoRequest
 	}
@@ -384,18 +472,26 @@ func (d *DB) Request(ctx context.Context, id string) (Pending, error) {
 	if p.State != "" {
 		return Pending{}, ErrNoRequest
 	}
+	if browser == "" || subtle.ConstantTimeCompare([]byte(browser), []byte(p.Browser)) != 1 {
+		return Pending{}, ErrNotYours
+	}
 	return p, nil
 }
 
-// Approve marks a request approved by subject from one browser, and returns
-// the upstream state to carry. It fails if the request is gone, expired or
-// already approved, so one consent cannot start two sign-ins.
-func (d *DB) Approve(ctx context.Context, id, subject, browser string) (string, error) {
+// Approve marks a request approved by subject and records where to send the
+// browser next. It fails if the request is gone, expired, already approved
+// or was started in another browser, so one consent cannot start two
+// sign-ins.
+func (d *DB) Approve(ctx context.Context, id, subject, browser, upstream string) (string, error) {
+	req, err := d.Request(ctx, id, browser)
+	if err != nil {
+		return "", err
+	}
 	state := randomString(24)
 	res, err := d.db.ExecContext(ctx,
-		`UPDATE pending SET state = ?, subject = ?, browser = ?, expires_at = ?
+		`UPDATE pending SET state = ?, subject = ?, upstream = ?, expires_at = ?
 		 WHERE id = ? AND state IS NULL AND expires_at >= ?`,
-		state, subject, browser, d.Now().Add(pendingTTL).Unix(), id, d.Now().Unix())
+		state, subject, upstream, d.Now().Add(pendingTTL).Unix(), id, d.Now().Unix())
 	if err != nil {
 		return "", err
 	}
@@ -406,13 +502,60 @@ func (d *DB) Approve(ctx context.Context, id, subject, browser string) (string, 
 	if n == 0 {
 		return "", ErrNoRequest
 	}
+	// An approved client is in flight, so it must not be evicted now.
+	d.touchClient(ctx, req.ClientID)
 	return state, nil
+}
+
+// SetUpstream records where an approved authorization sends the browser.
+// Approve mints the state, so the URL that carries it is written after.
+func (d *DB) SetUpstream(ctx context.Context, state, upstream string) error {
+	res, err := d.db.ExecContext(ctx,
+		`UPDATE pending SET upstream = ? WHERE state = ?`, upstream, state)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNoState
+	}
+	return nil
 }
 
 // DeleteRequest drops a request the user refused.
 func (d *DB) DeleteRequest(ctx context.Context, id string) error {
 	_, err := d.db.ExecContext(ctx, `DELETE FROM pending WHERE id = ? AND state IS NULL`, id)
 	return err
+}
+
+// UpstreamFor returns where an approved authorization should send the
+// browser, without consuming it. The consent POST answers with a local
+// redirect to this, so the form's own response never points off-site.
+func (d *DB) UpstreamFor(ctx context.Context, state, browser string) (string, error) {
+	if state == "" {
+		return "", ErrNoState
+	}
+	var upstream, want string
+	var exp int64
+	err := d.db.QueryRowContext(ctx,
+		`SELECT upstream, browser, expires_at FROM pending WHERE state = ?`, state).
+		Scan(&upstream, &want, &exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNoState
+	}
+	if err != nil {
+		return "", err
+	}
+	if d.Now().After(time.Unix(exp, 0).UTC()) {
+		return "", ErrNoState
+	}
+	if browser == "" || subtle.ConstantTimeCompare([]byte(browser), []byte(want)) != 1 {
+		return "", ErrNotYours
+	}
+	return upstream, nil
 }
 
 // TakePending consumes the approved authorization for state. It is removed
@@ -425,9 +568,9 @@ func (d *DB) TakePending(ctx context.Context, state string) (Pending, error) {
 	var exp int64
 	err := d.db.QueryRowContext(ctx,
 		`DELETE FROM pending WHERE state = ?
-		 RETURNING id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, subject, browser, expires_at`, state).
+		 RETURNING id, state, client_id, redirect_uri, client_state, challenge, scope, verifier, subject, browser, upstream, expires_at`, state).
 		Scan(&p.ID, &p.State, &p.ClientID, &p.RedirectURI, &p.ClientState, &p.Challenge, &p.Scope,
-			&p.Verifier, &p.Subject, &p.Browser, &exp)
+			&p.Verifier, &p.Subject, &p.Browser, &p.Upstream, &exp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Pending{}, ErrNoState
 	}
@@ -438,29 +581,7 @@ func (d *DB) TakePending(ctx context.Context, state string) (Pending, error) {
 	if d.Now().After(p.Expires) {
 		return Pending{}, ErrNoState
 	}
-	d.touchClient(ctx, p.ClientID)
 	return p, nil
-}
-
-// RecordApproval remembers that subject approved clientID, so the consent
-// page is shown once per client and not on every sign-in.
-func (d *DB) RecordApproval(ctx context.Context, subject, clientID string) error {
-	_, err := d.db.ExecContext(ctx,
-		`INSERT INTO approvals (subject, client_id, granted_at) VALUES (?, ?, ?)
-		 ON CONFLICT (subject, client_id) DO UPDATE SET granted_at = excluded.granted_at`,
-		subject, clientID, d.Now().Unix())
-	return err
-}
-
-// Approved reports whether subject already approved clientID.
-func (d *DB) Approved(ctx context.Context, subject, clientID string) (bool, error) {
-	var one int
-	err := d.db.QueryRowContext(ctx,
-		`SELECT 1 FROM approvals WHERE subject = ? AND client_id = ?`, subject, clientID).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil, err
 }
 
 // Code is one of phial's authorization codes, holding the upstream token
@@ -559,6 +680,8 @@ func (d *DB) prune(ctx context.Context) {
 	now := d.Now().Unix()
 	_, _ = d.db.ExecContext(ctx, `DELETE FROM pending WHERE expires_at < ?`, now)
 	_, _ = d.db.ExecContext(ctx, `DELETE FROM codes WHERE expires_at < ?`, now)
+	_, _ = d.db.ExecContext(ctx, `DELETE FROM refresh_bindings WHERE bound_at < ?`,
+		d.Now().Add(-bindingTTL).Unix())
 }
 
 func hashSecret(s string) string {

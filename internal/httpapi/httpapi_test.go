@@ -493,3 +493,157 @@ func TestProxyKeepsPastedClientIdsWorking(t *testing.T) {
 		t.Errorf("authorize for an unknown client = %d, want 400", resp2.StatusCode)
 	}
 }
+
+// TestConsentPageGuards walks the consent step through the real web layer:
+// the session requirement, the CSRF check, and the fact that a GET has no
+// side effects. Round 2 of the council review found that a GET used to
+// approve a remembered client outright, which a bare image tag could fire,
+// so these are regression tests, not happy-path checks.
+func TestConsentPageGuards(t *testing.T) {
+	m, err := tenant.New(t.TempDir(), rank.Default(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/.well-known/openid-configuration") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issuer":"http://` + r.Host + `/o/l/","authorization_endpoint":"http://` + r.Host + `/o/authorize","token_endpoint":"http://` + r.Host + `/o/token"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(up.Close)
+
+	a := auth.New(tok, false)
+	a.Primary = "jsp"
+	oa := &auth.OAuth{Issuer: up.URL + "/o/l", ClientID: "lard", ClientSecret: "s", Allowed: m.Allowed, HTTP: up.Client()}
+	pdb, err := oauthproxy.Open(filepath.Join(t.TempDir(), "oauth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pdb.Close() })
+	proxy := &oauthproxy.Proxy{
+		DB: pdb, HTTP: up.Client(), Permit: m.Allowed,
+		Subject: func(context.Context, string) (string, error) { return "jsp", nil },
+		Resolve: func(ctx context.Context) (oauthproxy.Upstream, error) {
+			e, err := oa.Endpoints(ctx)
+			if err != nil {
+				return oauthproxy.Upstream{}, err
+			}
+			return oauthproxy.Upstream{Authorization: e.Authorization, Token: e.Token, ClientID: "lard"}, nil
+		},
+	}
+	h, err := New(Options{Manager: m, Auth: a, OAuth: oa, Mode: "oauth", Primary: "jsp", UILogin: "token", Proxy: proxy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	oa.PublicURL, oa.ProxyIssuer, proxy.PublicURL = srv.URL, srv.URL, srv.URL
+
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	// Register a client the way a hosted MCP client would.
+	reg, err := c.Post(srv.URL+oauthproxy.PathRegister, "application/json",
+		strings.NewReader(`{"redirect_uris":["https://client.example/cb"],"client_name":"Some App"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var client struct {
+		ID string `json:"client_id"`
+	}
+	_ = json.NewDecoder(reg.Body).Decode(&client)
+	reg.Body.Close()
+	if client.ID == "" {
+		t.Fatal("registration returned no client_id")
+	}
+
+	// Authorize lands on the consent page and pins the browser cookie.
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {client.ID},
+		"redirect_uri": {"https://client.example/cb"}, "state": {"s"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+		"code_challenge_method": {"S256"},
+	}
+	resp, err := c.Get(srv.URL + oauthproxy.PathAuthorize + "?" + q.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if !strings.HasPrefix(loc, oauthproxy.PathConsent) {
+		t.Fatalf("authorize -> %q, want the consent page", loc)
+	}
+	rq := strings.TrimPrefix(loc, oauthproxy.PathConsent+"?rq=")
+
+	// 1. The consent page needs a session.
+	resp, _ = c.Get(srv.URL + loc)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(resp.Header.Get("Location"), "/login") {
+		t.Fatalf("consent with no session = %d -> %q, want a redirect to /login", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// 2. A POST with no session and no CSRF cannot approve.
+	resp, _ = c.PostForm(srv.URL+oauthproxy.PathConsent, url.Values{"rq": {rq}, "decision": {"approve"}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous approve = %d, want 401", resp.StatusCode)
+	}
+
+	// Sign in.
+	resp, _ = c.PostForm(srv.URL+"/login", url.Values{"token": {tok}})
+	resp.Body.Close()
+
+	// 3. The page renders and names the app. A GET must not approve.
+	resp, _ = c.Get(srv.URL + loc)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("consent page = %d, body %s", resp.StatusCode, body)
+	}
+	for _, want := range []string{"Some App", "client.example/cb", "registered itself"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("consent page does not mention %q", want)
+		}
+	}
+	if l := resp.Header.Get("Location"); l != "" {
+		t.Fatalf("the consent GET redirected to %q, so it had a side effect", l)
+	}
+	// Loading it again still works, which proves the GET consumed nothing.
+	resp, _ = c.Get(srv.URL + loc)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second consent GET = %d, want the request still waiting", resp.StatusCode)
+	}
+
+	// 4. A POST without the CSRF token is refused.
+	resp, _ = c.PostForm(srv.URL+oauthproxy.PathConsent, url.Values{"rq": {rq}, "decision": {"approve"}})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("approve without CSRF = %d, want 403", resp.StatusCode)
+	}
+
+	// 5. With the CSRF token it approves, and stays on phial's own origin so
+	// the page's form-action can never cancel the navigation.
+	mt := csrfRe.FindSubmatch(body)
+	if mt == nil {
+		t.Fatal("no CSRF token on the consent page")
+	}
+	resp, _ = c.PostForm(srv.URL+oauthproxy.PathConsent,
+		url.Values{"csrf": {string(mt[1])}, "rq": {rq}, "decision": {"approve"}})
+	resp.Body.Close()
+	next := resp.Header.Get("Location")
+	if resp.StatusCode != http.StatusSeeOther || !strings.HasPrefix(next, oauthproxy.PathContinue) {
+		t.Fatalf("approve = %d -> %q, want a redirect to %s", resp.StatusCode, next, oauthproxy.PathContinue)
+	}
+
+	// 6. The continue hop is what points at the provider.
+	resp, _ = c.Get(srv.URL + next)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(resp.Header.Get("Location"), up.URL) {
+		t.Fatalf("continue = %d -> %q, want the provider", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}

@@ -462,11 +462,18 @@ The server also serves a browser UI at `/`, for a person to read and tend the me
   Without that, open registration would be an account-takeover path: register a client pointing at
   your own address, send the user one link, and take the tokens their sign-in produces.
 
-  A first-party client, meaning `auth.client_id` and the ids in `auth.accepted_audiences`, is
-  seeded at startup and treated as configured rather than self-registered: it skips consent, may
-  use a loopback redirect URI it never registered, and may use the device grant. That is what
-  keeps a pasted client id and `phial-client`'s device login working once phial, not the upstream,
-  is the authorization server a client discovers. A self-registered client gets none of the three.
+  Consent has no exemptions. There is no remembered approval and no client that skips the page:
+  two earlier designs had both, and the council review found that each one re-opened the hole.
+  The browser is pinned when the request is created rather than when it is approved, so a handle
+  made anywhere else cannot be approved in the user's browser. That is what stopped a local
+  process from building its own consent URL and opening it with `xdg-open`.
+
+  A first-party client, meaning `auth.client_id` and the ids in `auth.first_party_clients`, is
+  seeded at startup and treated as configured rather than self-registered. That buys it exactly
+  two things: a consent page without the self-registered warning, and a loopback redirect URI it
+  could not register ahead of time. It authenticates like any other client, and the device grant
+  it may use runs the same subject and `allowed_users` checks as the code flow. The list is not
+  `accepted_audiences`, which answers a different question and must grant no client privileges.
 
   The proxy issues no tokens of its own, so the introspection and audience checks above do not
   change. What it adds, it adds under its own rules: PKCE S256 is required, not optional; a code

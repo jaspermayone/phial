@@ -173,13 +173,14 @@ func TestRequestNeedsApprovalBeforeItCanComplete(t *testing.T) {
 	id, err := d.PutRequest(ctx, Pending{
 		ClientID: "phc_1", RedirectURI: "https://a.example/cb",
 		ClientState: "cs", Challenge: "ch", Scope: "openid", Verifier: "vf",
+		Browser: "browserhash",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Readable for the consent page, repeatedly, without being consumed.
 	for range 2 {
-		req, err := d.Request(ctx, id)
+		req, err := d.Request(ctx, id, "browserhash")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +189,7 @@ func TestRequestNeedsApprovalBeforeItCanComplete(t *testing.T) {
 		}
 	}
 	// Approval mints the upstream state and records who approved.
-	state, err := d.Approve(ctx, id, "jsp", "browserhash")
+	state, err := d.Approve(ctx, id, "jsp", "browserhash", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,10 +197,10 @@ func TestRequestNeedsApprovalBeforeItCanComplete(t *testing.T) {
 		t.Fatal("approve returned no state")
 	}
 	// It is no longer a request, so it cannot be approved a second time.
-	if _, err := d.Request(ctx, id); !errors.Is(err, ErrNoRequest) {
+	if _, err := d.Request(ctx, id, "browserhash"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("approved request err = %v, want ErrNoRequest", err)
 	}
-	if _, err := d.Approve(ctx, id, "jsp", "browserhash"); !errors.Is(err, ErrNoRequest) {
+	if _, err := d.Approve(ctx, id, "jsp", "browserhash", ""); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("second approve err = %v, want ErrNoRequest", err)
 	}
 	// And now it completes once.
@@ -219,7 +220,7 @@ func TestRequestNeedsApprovalBeforeItCanComplete(t *testing.T) {
 func TestUnapprovedRequestIsNotTakeable(t *testing.T) {
 	d, _ := newDB(t)
 	ctx := context.Background()
-	if _, err := d.PutRequest(ctx, Pending{ClientID: "phc_1"}); err != nil {
+	if _, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "browserhash"}); err != nil {
 		t.Fatal(err)
 	}
 	// An empty state must never match a row whose state is still NULL.
@@ -232,23 +233,23 @@ func TestRequestAndPendingExpire(t *testing.T) {
 	d, now := newDB(t)
 	ctx := context.Background()
 
-	id, err := d.PutRequest(ctx, Pending{ClientID: "phc_1"})
+	id, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "browserhash"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	*now = now.Add(requestTTL + time.Second)
-	if _, err := d.Request(ctx, id); !errors.Is(err, ErrNoRequest) {
+	if _, err := d.Request(ctx, id, "browserhash"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("expired request err = %v, want ErrNoRequest", err)
 	}
-	if _, err := d.Approve(ctx, id, "jsp", "b"); !errors.Is(err, ErrNoRequest) {
+	if _, err := d.Approve(ctx, id, "jsp", "browserhash", ""); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("approving an expired request err = %v, want ErrNoRequest", err)
 	}
 
-	id2, err := d.PutRequest(ctx, Pending{ClientID: "phc_1"})
+	id2, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "browserhash"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := d.Approve(ctx, id2, "jsp", "b")
+	state, err := d.Approve(ctx, id2, "jsp", "browserhash", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,38 +262,15 @@ func TestRequestAndPendingExpire(t *testing.T) {
 func TestDeleteRequest(t *testing.T) {
 	d, _ := newDB(t)
 	ctx := context.Background()
-	id, err := d.PutRequest(ctx, Pending{ClientID: "phc_1"})
+	id, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "browserhash"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.DeleteRequest(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Request(ctx, id); !errors.Is(err, ErrNoRequest) {
+	if _, err := d.Request(ctx, id, "browserhash"); !errors.Is(err, ErrNoRequest) {
 		t.Errorf("err = %v, want ErrNoRequest", err)
-	}
-}
-
-func TestApprovals(t *testing.T) {
-	d, _ := newDB(t)
-	ctx := context.Background()
-	ok, err := d.Approved(ctx, "jsp", "phc_1")
-	if err != nil || ok {
-		t.Fatalf("Approved before any approval = %v, %v", ok, err)
-	}
-	if err := d.RecordApproval(ctx, "jsp", "phc_1"); err != nil {
-		t.Fatal(err)
-	}
-	// Recording twice must not fail.
-	if err := d.RecordApproval(ctx, "jsp", "phc_1"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := d.Approved(ctx, "jsp", "phc_1"); err != nil || !ok {
-		t.Fatalf("Approved = %v, %v, want true", ok, err)
-	}
-	// One user's approval is not another's.
-	if ok, err := d.Approved(ctx, "someone-else", "phc_1"); err != nil || ok {
-		t.Fatalf("another subject's approval leaked: %v, %v", ok, err)
 	}
 }
 
@@ -393,7 +371,7 @@ func TestRefreshBinding(t *testing.T) {
 func TestPruneDropsExpiredRows(t *testing.T) {
 	d, now := newDB(t)
 	ctx := context.Background()
-	if _, err := d.PutRequest(ctx, Pending{ClientID: "phc_1"}); err != nil {
+	if _, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "browserhash"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.PutCode(ctx, Code{ClientID: "phc_1", Token: []byte(`{}`)}); err != nil {
@@ -401,7 +379,7 @@ func TestPruneDropsExpiredRows(t *testing.T) {
 	}
 	*now = now.Add(requestTTL + time.Hour)
 	// Any write prunes, so this one clears both tables.
-	if _, err := d.PutRequest(ctx, Pending{ClientID: "phc_1"}); err != nil {
+	if _, err := d.PutRequest(ctx, Pending{ClientID: "phc_1", Browser: "browserhash"}); err != nil {
 		t.Fatal(err)
 	}
 	var pending, codes int
@@ -503,9 +481,6 @@ func TestReopenKeepsClients(t *testing.T) {
 	if err := d.CreateClient(ctx, &Client{ID: "phc_1", RedirectURIs: []string{"https://a.example/cb"}, AuthMethod: AuthBasic}, "s"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.RecordApproval(ctx, "jsp", "phc_1"); err != nil {
-		t.Fatal(err)
-	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -522,8 +497,5 @@ func TestReopenKeepsClients(t *testing.T) {
 	}
 	if !c.CheckSecret("s") {
 		t.Error("the client did not survive a reopen")
-	}
-	if ok, _ := again.Approved(ctx, "jsp", "phc_1"); !ok {
-		t.Error("the approval did not survive a reopen")
 	}
 }

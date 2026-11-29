@@ -27,15 +27,11 @@
   <form method="post" action="/oauth/consent" class="form">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="rq" value="{{.ID}}">
-    <div class="field">
-      <label for="remember">
-        <input id="remember" name="remember" type="checkbox" value="1">
-        Do not ask again for this app
-      </label>
-    </div>
     <button type="submit" name="decision" value="approve" class="button primary wide">Approve</button>
     <button type="submit" name="decision" value="deny" class="button wide">Deny</button>
   </form>
+  <p class="lede">phial asks this every time an app signs in. There is no way to
+  skip it, because the page is the only place you can see which app is asking.</p>
   {{end}}
 </section>
 {{end}}

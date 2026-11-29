@@ -650,48 +650,41 @@ func (u *UI) supersede(w http.ResponseWriter, r *http.Request, s *auth.Session, 
 //
 // The proxy makes every client look like phial to the upstream, so the
 // upstream can no longer ask this question: it sees one already-trusted
-// client every time. phial has to ask it here instead. Without this page,
-// anyone could register a client, send the user one link, and collect the
-// user's tokens at their own redirect URI.
+// client every time. phial has to ask it here instead, on every sign-in,
+// for every client. It renders only: approval happens on the POST below,
+// which the session wrapper holds to a CSRF token. An earlier version
+// approved straight from this GET for a remembered client, which a bare
+// image tag could fire.
 func (u *UI) consentPage(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
-	id := r.URL.Query().Get("rq")
-	req, err := u.o.Proxy.ConsentRequestFor(r.Context(), id)
+	req, err := u.o.Proxy.ConsentRequestFor(w, r, r.URL.Query().Get("rq"))
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		u.show(w, r, s, v, "error", page{Title: "Sign-in expired",
-			Error: "This sign-in request is unknown or has expired. Start again from the app."})
-		return
-	}
-	// An app the user already approved, and the server's own clients, go
-	// straight through: there is no unknown party to name.
-	if ok, err := u.o.Proxy.AlreadyApproved(r.Context(), id, s.Subject); err == nil && ok {
-		u.approve(w, r, s, v, id, false)
+			Error: "This sign-in request is unknown, has expired, or was started in a different browser. Start again from the app."})
 		return
 	}
 	u.show(w, r, s, v, "consent", page{Title: "Approve this app?", Data: req})
 }
 
-// consent records the decision. The session's CSRF token is already checked
-// by the session wrapper, so a cross-site POST cannot approve an app.
+// consent records the decision. The session wrapper has already checked the
+// CSRF token, so a cross-site POST cannot approve an app.
 func (u *UI) consent(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
 	id := r.PostFormValue("rq")
 	if r.PostFormValue("decision") != "approve" {
-		if to := u.o.Proxy.Deny(r.Context(), id); to != "" {
+		if to := u.o.Proxy.Deny(w, r, id); to != "" {
 			http.Redirect(w, r, to, http.StatusSeeOther)
 			return
 		}
 		u.show(w, r, s, v, "error", page{Title: "Refused", Error: "The app was refused."})
 		return
 	}
-	u.approve(w, r, s, v, id, r.PostFormValue("remember") == "1")
-}
-
-func (u *UI) approve(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View, id string, remember bool) {
-	to, err := u.o.Proxy.Approve(w, r, id, s.Subject, remember)
+	to, err := u.o.Proxy.Approve(w, r, id, s.Subject)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		u.show(w, r, s, v, "error", page{Title: "Sign-in failed", Error: err.Error()})
 		return
 	}
+	// to is on phial, which keeps this inside the Content-Security-Policy
+	// form-action of the page the form came from. It then forwards upstream.
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }

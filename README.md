@@ -53,13 +53,24 @@ Without that step the open registration endpoint would be an account-takeover pa
 register a client pointing at their own address, send you one link, and collect your tokens when
 you signed in. Registration on its own now grants nothing, because an unapproved client is inert.
 
-Two kinds of client are treated differently:
+There is no "do not ask again", and no client skips the page. Two earlier attempts at this added
+exemptions to save a click, and an adversarial review found that each one re-opened the hole the
+page exists to close. The page is the only place you can see which app is asking, so it is not
+optional.
 
-- **First-party**, meaning `auth.client_id` and everything in `auth.accepted_audiences`. These are
-  ids you configured, so they skip the consent page, may use a loopback redirect URI they never
-  registered, and may use the device grant that `phial-client` signs in with.
-- **Self-registered**, meaning everything from `/oauth/register`. These need consent, must use a
-  redirect URI they registered exactly, and cannot use the device grant.
+Two kinds of client are treated differently, in two narrow ways:
+
+- **First-party**, meaning `auth.client_id` and `auth.first_party_clients`. These are ids you
+  configured, so their consent page carries no "this app registered itself" warning, they may use
+  a loopback redirect URI they could not register ahead of time, and they may use the device grant
+  that `phial-client` signs in with. They still authenticate, and they are still approved by hand
+  every time.
+- **Self-registered**, meaning everything from `/oauth/register`. These must use a redirect URI
+  they registered exactly, and cannot use the device grant.
+
+`auth.first_party_clients` is deliberately separate from `auth.accepted_audiences`. The audience
+list answers "whose tokens do I accept", which is a different question, and an id listed there
+must not thereby become a client phial treats as its own.
 
 To turn it on:
 
@@ -166,6 +177,7 @@ The server reads `$PHIAL_CONFIG`, or `~/.config/phial/config.toml`. Environment 
 | `auth.accepted_audiences` | `PHIAL_ACCEPTED_AUDIENCES` | | audiences besides `<public_url>/mcp` |
 | `auth.ui_login` | `PHIAL_UI_LOGIN` | `token` | `token` or `oauth` (needs `<public_url>/auth/callback` registered) |
 | `auth.proxy_registration` | `PHIAL_PROXY_REGISTRATION` | `false` | phial registers MCP clients itself (needs `<public_url>/oauth/callback` registered); see below |
+| `auth.first_party_clients` | `PHIAL_FIRST_PARTY_CLIENTS` | `[client_id]` | upstream client ids you own; they may use a loopback redirect URI and the device grant |
 | `llm.provider` | `PHIAL_LLM_PROVIDER` | `anthropic` | `anthropic` (the Claude API) or `openai` (any OpenAI-compatible endpoint) |
 | `llm.model` | `PHIAL_LLM_MODEL` | | extraction model, e.g. `claude-haiku-5-5`; empty keeps extraction off |
 | `llm.base_url` | `PHIAL_LLM_BASE_URL` | OpenRouter for `openai` | endpoint; optional override for `anthropic` |
