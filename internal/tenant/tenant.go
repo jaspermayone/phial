@@ -605,6 +605,13 @@ func (v *View) Near(ctx context.Context, subject, text string) (*store.Phial, fl
 	return src.Store.Near(ctx, subject, text)
 }
 
+// NearN lists up to n active phials close to text in the source that owns
+// the subject.
+func (v *View) NearN(ctx context.Context, subject, text string, n int) ([]store.Phial, error) {
+	src, _ := v.For(subject)
+	return src.Store.NearN(ctx, subject, text, n)
+}
+
 // Propose queues a change to a phial wherever it lives.
 func (v *View) Propose(ctx context.Context, p store.Proposal) (*store.Proposal, error) {
 	src, _, err := v.Where(ctx, p.TargetID)

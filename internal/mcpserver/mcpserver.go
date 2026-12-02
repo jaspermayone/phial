@@ -401,7 +401,9 @@ func (h *handlers) review(ctx context.Context, _ *mcp.CallToolRequest, a reviewA
 				fmt.Fprintf(&b, " (shared: %s)", p.Pool)
 			}
 			fmt.Fprintf(&b, " · by %s · %s\n", p.ProposedBy, p.Reason)
-			if p.Target != nil {
+			if p.Action == "retract" && p.Target != nil {
+				fmt.Fprintf(&b, "    retract [%s]: %s\n    because: %s\n", p.Target.ID, p.Target.Text, p.Text)
+			} else if p.Target != nil {
 				fmt.Fprintf(&b, "    target [%s]: %s\n", p.Target.ID, render.Diff(p.Target.Text, p.Text))
 			} else {
 				fmt.Fprintf(&b, "    + %s\n", p.Text)

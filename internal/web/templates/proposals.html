@@ -3,7 +3,7 @@
 <div class="title-row">
   <div>
     <h1>Proposals</h1>
-    <p class="lede">Changes that extraction found in sessions and that wait for a person. Apply one to supersede the target, or reject it.</p>
+    <p class="lede">Changes that extraction found in sessions and that wait for a person. Apply one to supersede the target (or, for a retract, to retract it), or reject it.</p>
   </div>
 </div>
 <nav class="tabs" aria-label="State">
@@ -21,7 +21,7 @@
       {{if .Target}}<a class="mono" href="/p/{{.Target.ID}}">{{.Target.ID}}</a>{{end}}
       <span class="muted" title="{{when .CreatedAt}}">{{age .CreatedAt}}</span>
     </div>
-    {{if .Target}}<p class="change">{{template "wdiff" (diff .Target.Text .Text)}}</p>{{else}}<p class="change"><ins>{{.Text}}</ins></p>{{end}}
+    {{if and .Target (eq .Action "retract")}}<p class="change"><del>{{.Target.Text}}</del></p><p class="muted note">{{.Text}}</p>{{else if .Target}}<p class="change">{{template "wdiff" (diff .Target.Text .Text)}}</p>{{else}}<p class="change"><ins>{{.Text}}</ins></p>{{end}}
     {{if .Reason}}<p class="muted note">{{.Reason}}</p>{{end}}
     {{if eq .State "pending"}}
     <div class="row-actions">

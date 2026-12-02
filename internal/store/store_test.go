@@ -481,3 +481,29 @@ func TestSessionsAndProposals(t *testing.T) {
 		t.Fatalf("applied list = %+v", ps)
 	}
 }
+
+func TestProposeRetract(t *testing.T) {
+	s, _ := open(t)
+	ctx := context.Background()
+	p, _, err := s.Remember(ctx, RememberInput{Subject: "areas/x", Kind: "fact", Text: "x runs on alastor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Propose(ctx, Proposal{Action: "retract", TargetID: p.ID, Text: "Repeats ph_y"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("retract without a reason: %v", err)
+	}
+	if _, err := s.Propose(ctx, Proposal{Action: "merge", TargetID: p.ID, Text: "other"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown action: %v", err)
+	}
+	pr, err := s.Propose(ctx, Proposal{Action: "retract", TargetID: p.ID, Text: "Repeats ph_y", Reason: "duplicate of ph_y"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Resolve(ctx, pr.ID, true, "jsp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != StatusRetracted || got.RetractReason != "duplicate of ph_y" {
+		t.Fatalf("after apply: %+v", got)
+	}
+}

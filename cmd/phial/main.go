@@ -39,9 +39,13 @@ Usage:
   phial extract [--user ID] [--retry-failed]
                                        run one extraction pass now; --retry-failed first
                                        requeues sessions whose last extraction failed
-  phial review-triage [--user ID] [--apply]
+  phial review-triage [--user ID] [--judge] [--apply]
                                        re-sort pending proposals: same text confirms the
-                                       phial, a sibling fact becomes a new phial
+                                       phial, a sibling fact becomes a new phial; --judge
+                                       sorts by meaning with the LLM
+  phial dedupe [--user ID] [--subject S] [--apply]
+                                       find phials that repeat each other; --apply files
+                                       retract proposals for review, it retracts nothing
   phial users                          list identities that have a store
   phial rank-report [--user ID] [--limit N]
   phial purge ID --reason TEXT [--user ID]
@@ -68,6 +72,8 @@ func main() {
 		err = extractCmd(ctx, os.Args[2:])
 	case "review-triage":
 		err = triageCmd(ctx, os.Args[2:])
+	case "dedupe":
+		err = dedupeCmd(ctx, os.Args[2:])
 	case "users":
 		err = users()
 	case "rank-report":
@@ -249,9 +255,9 @@ func extractCmd(ctx context.Context, args []string) error {
 		return err
 	}
 	defer m.Close()
-	client := &llm.Client{Provider: cfg.LLM.Provider, BaseURL: cfg.LLM.BaseURL, Model: cfg.LLM.Model, APIKey: cfg.LLM.APIKey}
-	if !client.Enabled() {
-		return errors.New("no LLM configured: set llm.model and llm.api_key (PHIAL_LLM_MODEL, PHIAL_LLM_API_KEY); provider anthropic needs no base_url")
+	client, err := llmClient(cfg)
+	if err != nil {
+		return err
 	}
 	v, err := viewFor(cfg, m, *user)
 	if err != nil {
@@ -367,10 +373,55 @@ func purge(ctx context.Context, args []string) error {
 	return nil
 }
 
+// llmClient builds the extraction model client from config.
+func llmClient(cfg *config.Config) (*llm.Client, error) {
+	client := &llm.Client{Provider: cfg.LLM.Provider, BaseURL: cfg.LLM.BaseURL, Model: cfg.LLM.Model, APIKey: cfg.LLM.APIKey}
+	if !client.Enabled() {
+		return nil, errors.New("no LLM configured: set llm.model and llm.api_key (PHIAL_LLM_MODEL, PHIAL_LLM_API_KEY); provider anthropic needs no base_url")
+	}
+	return client, nil
+}
+
+func dedupeCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("dedupe", flag.ContinueOnError)
+	user := userFlag(fs)
+	subject := fs.String("subject", "", "one subject; default every subject")
+	apply := fs.Bool("apply", false, "file retract proposals for review; without it only report")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, m, err := manager()
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	client, err := llmClient(cfg)
+	if err != nil {
+		return err
+	}
+	v, err := viewFor(cfg, m, *user)
+	if err != nil {
+		return err
+	}
+	res, err := extract.Dedupe(ctx, client, v, extract.DedupeOptions{Subject: *subject, Apply: *apply,
+		Log: func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) }})
+	if err != nil {
+		return err
+	}
+	mode := "would be filed"
+	if *apply {
+		mode = "filed"
+	}
+	fmt.Printf("%d subject(s), %d close pair(s) judged: %d retract proposal(s) %s, %d conflict(s) and %d long phial(s) listed for a person\n",
+		res.Subjects, res.Pairs, res.Duplicates, mode, res.Conflicts, res.Long)
+	return nil
+}
+
 func triageCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("review-triage", flag.ContinueOnError)
 	user := userFlag(fs)
 	apply := fs.Bool("apply", false, "resolve the proposals; without it only count")
+	judge := fs.Bool("judge", false, "sort by meaning with the LLM judge instead of by words")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -383,8 +434,18 @@ func triageCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	res, err := extract.Triage(ctx, v, *apply, func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) })
-	if err != nil {
+	logf := func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) }
+	var res extract.TriageResult
+	if *judge {
+		client, err := llmClient(cfg)
+		if err != nil {
+			return err
+		}
+		res, err = extract.TriageJudge(ctx, client, v, *apply, logf)
+		if err != nil {
+			return err
+		}
+	} else if res, err = extract.Triage(ctx, v, *apply, logf); err != nil {
 		return err
 	}
 	mode := "would be"
