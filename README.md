@@ -147,6 +147,7 @@ phial import lard --url URL          import from a running lard server (dry run)
 phial extract [--user ID]            run one extraction pass now
 phial users                          list identities with a store, and the pools
 phial rank-report [--user ID] [--limit N]
+phial stats [--user ID] [--days N] [--top N] [--json]   usage and health report (alias: vitality)
 phial purge ID --reason TEXT [--user ID]   remove one phial for good (writes an audit line)
 ```
 

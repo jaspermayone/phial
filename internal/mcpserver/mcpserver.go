@@ -44,16 +44,16 @@ func New(v *tenant.View) *mcp.Server {
 		&mcp.ServerOptions{Instructions: Instructions},
 	)
 	h := &handlers{v: v}
-	mcp.AddTool(s, &mcp.Tool{Name: "get_context", Description: "Session-start bundle: the profile, the top phials of this project's area, and the index of every subject. Call it first, with gitRemote and path."}, h.getContext)
-	mcp.AddTool(s, &mcp.Tool{Name: "recall", Description: "Search phials. Returns ranked phials with IDs and labels. Use a few specific words; add filters to narrow."}, h.recall)
-	mcp.AddTool(s, &mcp.Tool{Name: "outline", Description: "The path tree of a subject: depth 1 lists top-level paths, 2 adds full paths, 3 adds the top phials of each path."}, h.outline)
-	mcp.AddTool(s, &mcp.Tool{Name: "read", Description: "One subject's active phials as markdown, grouped by path. Accepts the same paths as lard's memory_read."}, h.read)
-	mcp.AddTool(s, &mcp.Tool{Name: "remember", Description: "Store one durable statement as a new phial. If an active phial in the subject has the same text, it is confirmed instead."}, h.remember)
-	mcp.AddTool(s, &mcp.Tool{Name: "supersede", Description: "Replace an active phial with new text. The old phial is kept as history."}, h.supersede)
-	mcp.AddTool(s, &mcp.Tool{Name: "retract", Description: "Mark an active phial as no longer true, with a reason. It is kept as history."}, h.retract)
-	mcp.AddTool(s, &mcp.Tool{Name: "confirm", Description: "Record that you checked an active phial and it is still true. This resets its age for ranking."}, h.confirm)
-	mcp.AddTool(s, &mcp.Tool{Name: "changes", Description: "Who changed what and when: the ledger for a phial, a subject, or everything, newest first, with word diffs."}, h.changes)
-	mcp.AddTool(s, &mcp.Tool{Name: "review", Description: "Proposed changes from extraction that wait for a person. List them, or apply or reject one by id."}, h.review)
+	mcp.AddTool(s, &mcp.Tool{Name: "get_context", Description: "Session-start bundle: the profile, the top phials of this project's area, and the index of every subject. Call it first, with gitRemote and path."}, logged("get_context", h.getContext))
+	mcp.AddTool(s, &mcp.Tool{Name: "recall", Description: "Search phials. Returns ranked phials with IDs and labels. Use a few specific words; add filters to narrow."}, logged("recall", h.recall))
+	mcp.AddTool(s, &mcp.Tool{Name: "outline", Description: "The path tree of a subject: depth 1 lists top-level paths, 2 adds full paths, 3 adds the top phials of each path."}, logged("outline", h.outline))
+	mcp.AddTool(s, &mcp.Tool{Name: "read", Description: "One subject's active phials as markdown, grouped by path. Accepts the same paths as lard's memory_read."}, logged("read", h.read))
+	mcp.AddTool(s, &mcp.Tool{Name: "remember", Description: "Store one durable statement as a new phial. If an active phial in the subject has the same text, it is confirmed instead."}, logged("remember", h.remember))
+	mcp.AddTool(s, &mcp.Tool{Name: "supersede", Description: "Replace an active phial with new text. The old phial is kept as history."}, logged("supersede", h.supersede))
+	mcp.AddTool(s, &mcp.Tool{Name: "retract", Description: "Mark an active phial as no longer true, with a reason. It is kept as history."}, logged("retract", h.retract))
+	mcp.AddTool(s, &mcp.Tool{Name: "confirm", Description: "Record that you checked an active phial and it is still true. This resets its age for ranking."}, logged("confirm", h.confirm))
+	mcp.AddTool(s, &mcp.Tool{Name: "changes", Description: "Who changed what and when: the ledger for a phial, a subject, or everything, newest first, with word diffs."}, logged("changes", h.changes))
+	mcp.AddTool(s, &mcp.Tool{Name: "review", Description: "Proposed changes from extraction that wait for a person. List them, or apply or reject one by id."}, logged("review", h.review))
 	return s
 }
 
@@ -134,7 +134,7 @@ func (h *handlers) getContext(ctx context.Context, _ *mcp.CallToolRequest, a get
 	var b strings.Builder
 	var served []store.Result
 
-	profile, err := h.v.Recall(ctx, store.Query{Subject: "profile", All: true})
+	profile, err := h.recallQ(ctx, store.Query{Subject: "profile", All: true})
 	if err != nil {
 		return fail(err)
 	}
@@ -157,7 +157,7 @@ func (h *handlers) getContext(ctx context.Context, _ *mcp.CallToolRequest, a get
 		if sub != nil && sub.Pool != "" {
 			fmt.Fprintf(&b, "This area is the shared pool %q: other people read and write it too.\n\n", sub.Pool)
 		}
-		rs, err := h.v.Recall(ctx, store.Query{Subject: area, All: true})
+		rs, err := h.recallQ(ctx, store.Query{Subject: area, All: true})
 		if err != nil {
 			return fail(err)
 		}
@@ -179,7 +179,8 @@ func (h *handlers) getContext(ctx context.Context, _ *mcp.CallToolRequest, a get
 	if ps, err := h.v.Proposals(ctx, "", 50); err == nil && len(ps) > 0 {
 		fmt.Fprintf(&b, "\n%d proposed change(s) wait for review; call review to see them.\n", len(ps))
 	}
-	h.v.RecordReceipts(ctx, "get_context", served)
+	setResults(ctx, len(served))
+	h.receipts(ctx, "get_context", served)
 	return text(b.String()), nil, nil
 }
 
@@ -199,14 +200,15 @@ type recallArgs struct {
 }
 
 func (h *handlers) recall(ctx context.Context, _ *mcp.CallToolRequest, a recallArgs) (*mcp.CallToolResult, any, error) {
-	rs, err := h.v.Recall(ctx, store.Query{
+	rs, err := h.recallQ(ctx, store.Query{
 		Text: a.Query, Subject: a.Subject, Kind: a.Kind, PathPrefix: a.Path, Scope: a.Scope,
 		Locus: a.Locus, Status: a.Status, Limit: a.Limit,
 	})
 	if err != nil {
 		return fail(err)
 	}
-	h.v.RecordReceipts(ctx, "recall", rs)
+	setResults(ctx, len(rs))
+	h.receipts(ctx, "recall", rs)
 	return text(render.Results(rs, h.now(), render.Options{InProject: a.InArea != "", Explain: a.Explain})), nil, nil
 }
 
@@ -222,7 +224,7 @@ func (h *handlers) outline(ctx context.Context, _ *mcp.CallToolRequest, a outlin
 	if a.Depth == 0 {
 		a.Depth = 2
 	}
-	rs, err := h.v.Recall(ctx, store.Query{Subject: a.Subject, PathPrefix: a.Path, All: true})
+	rs, err := h.recallQ(ctx, store.Query{Subject: a.Subject, PathPrefix: a.Path, All: true})
 	if err != nil {
 		return fail(err)
 	}
@@ -230,6 +232,7 @@ func (h *handlers) outline(ctx context.Context, _ *mcp.CallToolRequest, a outlin
 	if a.Path != "" {
 		title += " · " + a.Path
 	}
+	setResults(ctx, len(rs))
 	nodes := render.Outline(rs, a.Depth, 3)
 	if a.Depth >= 3 {
 		var served []store.Result
@@ -238,7 +241,7 @@ func (h *handlers) outline(ctx context.Context, _ *mcp.CallToolRequest, a outlin
 				served = append(served, c.Top...)
 			}
 		}
-		h.v.RecordReceipts(ctx, "outline", served)
+		h.receipts(ctx, "outline", served)
 	}
 	return text(render.OutlineText(title, nodes, h.now())), nil, nil
 }
@@ -254,11 +257,12 @@ func (h *handlers) read(ctx context.Context, _ *mcp.CallToolRequest, a readArgs)
 	if err != nil {
 		return fail(err)
 	}
-	rs, err := h.v.Recall(ctx, store.Query{Subject: sub.Path, Exact: true, All: true})
+	rs, err := h.recallQ(ctx, store.Query{Subject: sub.Path, Exact: true, All: true})
 	if err != nil {
 		return fail(err)
 	}
-	h.v.RecordReceipts(ctx, "read", rs)
+	setResults(ctx, len(rs))
+	h.receipts(ctx, "read", rs)
 	return text(render.Subject(sub, rs, h.now())), nil, nil
 }
 
