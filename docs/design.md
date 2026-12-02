@@ -249,8 +249,12 @@ The server exposes MCP and HTTP. The MCP tools:
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
 | `review` | List, apply or reject pending proposals. |
 
-Each read records a receipt. `phial vitality` shows phials that agents never get. These are
-candidates to retract or to rewrite with better paths.
+Each read records a receipt. `phial stats` (alias `phial vitality`) is a read-only report on use and
+health. It shows the most served phials, the active phials that agents never get (candidates to
+retract or to rewrite with better paths), how many extracted phials are ever served, extraction and
+review throughput, and ledger activity. Each MCP tool call also writes one `tool call` log line with
+the tool name, total time, store time and result count. Use these lines to decide whether a hot and
+cold storage tier is worth building.
 
 The client adds two tools to its local MCP server:
 
@@ -310,7 +314,7 @@ Rules:
 2. `get_context` and `outline` show the top phials for each subject by score. They fold the rest
    into one line, for example `+12 older phials, use recall`.
 3. Receipts do not change the score. A phial that is served often would rank higher, then be served
-   more often, and it would never go down. Receipts are for the `vitality` report only.
+   more often, and it would never go down. Receipts are for the `stats` report only.
 4. The half-lives, floors and trust values live in config, not in code, so they can be tuned
    without a migration.
 5. `phial rank-report` lists the active phials with the lowest scores. They are candidates to

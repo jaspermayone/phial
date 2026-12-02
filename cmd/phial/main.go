@@ -51,6 +51,8 @@ Usage:
                                        retract proposals for review, it retracts nothing
   phial users                          list identities that have a store
   phial rank-report [--user ID] [--limit N]
+  phial stats [--user ID] [--days N] [--top N] [--json]
+                                       usage and health report (alias: vitality)
   phial purge ID --reason TEXT [--user ID]
   phial version
 
@@ -81,6 +83,8 @@ func main() {
 		err = users()
 	case "rank-report":
 		err = rankReport(ctx, os.Args[2:])
+	case "stats", "vitality":
+		err = statsCmd(ctx, os.Args[2:])
 	case "purge":
 		err = purge(ctx, os.Args[2:])
 	case "version", "--version", "-v":
