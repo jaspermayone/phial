@@ -133,7 +133,7 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 			}
 		}
 		pairs := closePairs(ps)
-		dropped := map[string]bool{}
+		dropped, kept := map[string]bool{}, map[string]bool{}
 		for start := 0; start < len(pairs); start += dedupeBatch {
 			batch := pairs[start:min(start+dedupeBatch, len(pairs))]
 			verdicts, err := judgePairs(ctx, client, batch)
@@ -157,10 +157,10 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 					continue
 				}
 				keep, drop := choose(pr, vd.Verdict)
-				if dropped[keep.ID] || dropped[drop.ID] || pending[keep.ID] || pending[drop.ID] {
+				if dropped[keep.ID] || dropped[drop.ID] || kept[drop.ID] || pending[keep.ID] || pending[drop.ID] {
 					continue
 				}
-				dropped[drop.ID] = true
+				dropped[drop.ID], kept[keep.ID] = true, true
 				res.Duplicates++
 				logf("retract  %s (keeps %s) %s: %s", drop.ID, keep.ID, subject, vd.Note)
 				if !o.Apply {
@@ -176,6 +176,9 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 				}
 			}
 		}
+	}
+	if res.Failed > 0 && res.Pairs == 0 {
+		return res, fmt.Errorf("every judge call failed (%d pairs)", res.Failed)
 	}
 	return res, nil
 }
@@ -229,7 +232,7 @@ func judgePairs(ctx context.Context, client LLM, pairs []pair) (map[int]pairVerd
 	var b strings.Builder
 	for i, pr := range pairs {
 		fmt.Fprintf(&b, "PAIR %d\n  A [%s] (%s, by %s): %s\n  B [%s] (%s, by %s): %s\n\n",
-			i, pr.a.ID, pr.a.Kind, author(pr.a), clip(pr.a.Text, 2000), pr.b.ID, pr.b.Kind, author(pr.b), clip(pr.b.Text, 2000))
+			i, pr.a.ID, pr.a.Kind, author(pr.a), clip(oneLine(pr.a.Text), 2000), pr.b.ID, pr.b.Kind, author(pr.b), clip(oneLine(pr.b.Text), 2000))
 	}
 	raw, err := client.Complete(ctx, pairSystem, b.String(), 8192)
 	if err != nil {

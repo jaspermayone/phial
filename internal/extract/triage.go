@@ -16,6 +16,7 @@ type TriageResult struct {
 	Confirmed int // rejected, and the target confirmed: it said the same
 	New       int // rejected, and remembered as a new phial: a sibling fact
 	Skipped   int // no target text to compare against
+	Failed    int // judge calls or writes that failed; the proposal stays
 }
 
 // Triage re-sorts the pending proposals with Classify, for proposals made
@@ -100,7 +101,12 @@ func TriageJudge(ctx context.Context, client LLM, v *tenant.View, apply bool, lo
 		}
 		verdicts, err := Judge(ctx, client, items)
 		if err != nil {
-			return res, err
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			res.Failed += len(batch)
+			log("judge failed for %d proposal(s): %v", len(batch), err)
+			continue
 		}
 		for i, p := range batch {
 			vd, ok := verdicts[i]
@@ -108,38 +114,55 @@ func TriageJudge(ctx context.Context, client LLM, v *tenant.View, apply bool, lo
 				res.Skipped++
 				continue
 			}
+			if vd.Verdict == VerdictNew {
+				// The word rule is a floor: a proposal that covers most of
+				// its target stays for a person, whatever the judge says.
+				if cov, _ := store.Compare(p.Target.Text, p.Text); cov >= extendsAt {
+					vd.Verdict = VerdictRefines
+				}
+			}
 			log("%s %-11s %s: %.80s  (%s)", p.ID, vd.Verdict, p.Subject, p.Text, vd.Note)
 			switch vd.Verdict {
 			case VerdictRefines, VerdictContradicts:
 				res.Kept++
 			case VerdictSame:
-				res.Confirmed++
 				if !apply {
-					continue
-				}
-				if _, err := v.Resolve(ctx, p.ID, false); err != nil {
-					log("%s: reject failed: %v", p.ID, err)
+					res.Confirmed++
 					continue
 				}
 				if _, err := v.ConfirmAs(ctx, p.TargetID, Actor); err != nil {
-					log("%s: confirm of %s failed: %v", p.ID, p.TargetID, err)
-				}
-			default:
-				res.New++
-				if !apply {
+					res.Failed++
+					log("%s: confirm of %s failed, proposal kept: %v", p.ID, p.TargetID, err)
 					continue
 				}
 				if _, err := v.Resolve(ctx, p.ID, false); err != nil {
+					res.Failed++
 					log("%s: reject failed: %v", p.ID, err)
 					continue
 				}
+				res.Confirmed++
+			default:
+				if !apply {
+					res.New++
+					continue
+				}
+				// Remember first: a failed write keeps the proposal, so its
+				// text is never lost.
 				if _, _, err := v.Remember(ctx, store.RememberInput{
 					Subject: p.Subject, Kind: p.Kind, Text: p.Text, Paths: p.Paths,
 					Origin: "extracted", Actor: Actor,
 					Provenance: store.Provenance{SessionID: p.SessionID, Source: "judge triage of " + p.ID},
 				}); err != nil {
-					log("%s: remember failed: %v", p.ID, err)
+					res.Failed++
+					log("%s: remember failed, proposal kept: %v", p.ID, err)
+					continue
 				}
+				if _, err := v.Resolve(ctx, p.ID, false); err != nil {
+					res.Failed++
+					log("%s: reject failed: %v", p.ID, err)
+					continue
+				}
+				res.New++
 			}
 		}
 	}

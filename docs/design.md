@@ -361,13 +361,14 @@ Clean-up commands, all dry runs unless `--apply` is given:
   wait for a person.
 - `phial review-triage --judge` re-sorts pending proposals by meaning: `same` rejects the proposal
   and confirms the phial, `new` rejects it and remembers the text as a new phial, `refines` and
-  `contradicts` stay for a person. Without `--judge` it uses the word rule.
+  `contradicts` stay for a person. The word floor holds here too: a proposal that covers 0.7 or
+  more of its target stays, whatever the verdict. A failed write keeps the proposal pending. Without `--judge` it uses the word rule.
 - `phial dedupe [--subject S]` judges each pair of phials in a subject that share half their
   words. For a duplicate it files a retract proposal for the phial that adds nothing. It keeps a
   phial recorded on purpose over an extracted one, then the longer text. It lists conflicts and
   phials longer than 1,500 characters (split candidates) for a person and changes nothing for
   them. Shared pools, and phials that already have a pending proposal, are left alone. A failed
-  judge call skips its batch and the pass goes on.
+  judge call skips its batch and the pass goes on; the command fails when every call failed.
 
 ## 8. Write path: sessions
 

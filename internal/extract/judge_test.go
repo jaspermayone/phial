@@ -372,3 +372,74 @@ func TestDedupeRepeatRunFilesNothingNew(t *testing.T) {
 		t.Fatalf("%d pending retracts after two runs, want 1", len(ps))
 	}
 }
+
+func TestJudgedNewNotConfirmedByOlderPhial(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	p := seed(t, v, "authored", "phial uses Traefik for TLS on alastor")
+	f := &fakeLLM{
+		cands:    []Candidate{{Text: "phial does not use Traefik on alastor", Subject: "areas/phial", Kind: "fact"}},
+		verdicts: map[string]string{"does not": VerdictNew},
+	}
+	res, err := Session(ctx, f, v, session())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Confirmed != 0 || res.Proposed != 1 {
+		t.Fatalf("result = %+v; a judged-new candidate confirmed the older phial", res)
+	}
+	if got, _ := v.Get(ctx, p.ID); got.Status != store.StatusActive || got.Text != p.Text {
+		t.Fatal("the authored phial changed")
+	}
+}
+
+func TestSessionRewordingsFileOnePhial(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	seed(t, v, "extracted", "phial web UI listens behind Traefik")
+	f := &fakeLLM{
+		cands: []Candidate{
+			{Text: "The phial web UI offers a dark theme", Subject: "areas/phial", Kind: "fact"},
+			{Text: "phial web UI offers a dark theme", Subject: "areas/phial", Kind: "fact"},
+		},
+		verdicts: map[string]string{"dark theme": VerdictNew},
+	}
+	res, err := Session(ctx, f, v, session())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Created != 1 || res.Confirmed != 1 {
+		t.Fatalf("result = %+v; two rewordings in one session made two phials", res)
+	}
+}
+
+func TestTriageJudgeKeepsFloorProposal(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	a := seed(t, v, "extracted", "phial deploys to alastor with docker compose and Traefik")
+	if _, err := v.Propose(ctx, store.Proposal{TargetID: a.ID, Text: "phial deploys to remus with docker compose and Traefik", Reason: "judged new but restates 80% of the phial"}); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeLLM{verdicts: map[string]string{"remus": VerdictNew}}
+	res, err := TriageJudge(ctx, f, v, true, func(string, ...any) {})
+	if err != nil || res.Kept != 1 || res.New != 0 {
+		t.Fatalf("TriageJudge = %+v, %v; the floor was lowered", res, err)
+	}
+}
+
+func TestDedupeAllFailedIsAnError(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	seed(t, v, "extracted", "phial-client sync runs every 5 minutes through launchd on remus")
+	seed(t, v, "extracted", "Run phial-client sync every 5 minutes through launchd on remus")
+	res, err := Dedupe(ctx, errLLM{}, v, DedupeOptions{})
+	if err == nil || res.Failed != 1 {
+		t.Fatalf("Dedupe = %+v, %v; want an error when every call failed", res, err)
+	}
+}
+
+type errLLM struct{}
+
+func (errLLM) Complete(context.Context, string, string, int) (string, error) {
+	return "", errors.New("401")
+}

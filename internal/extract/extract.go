@@ -170,7 +170,7 @@ func Session(ctx context.Context, client LLM, v *tenant.View, se store.Session) 
 		return res, fmt.Errorf("parse: %w (reply: %.200s)", err, raw)
 	}
 	res.Candidates = len(cands)
-	f := filer{v: v, se: se, res: &res}
+	f := filer{v: v, se: se, res: &res, created: new([]store.Phial)}
 	var gray []queued
 	for _, c := range cands {
 		text := strings.TrimSpace(c.Text)
@@ -240,8 +240,8 @@ func Session(ctx context.Context, client LLM, v *tenant.View, se store.Session) 
 				}
 			default:
 				// The word rule is a floor the judge cannot lower: a candidate
-				// that restates most of a phial still waits for review.
-				if best, cov, cont := bestByCoverage(q.near, q.c.Text); best != nil && Classify(cov, cont) == "propose" {
+				// that covers most of a phial's words still waits for review.
+				if best, cov, _ := bestByCoverage(q.near, q.c.Text); best != nil && cov >= extendsAt {
 					f.propose(ctx, q.c, best, fmt.Sprintf("judged new but restates %d%% of the phial; extracted from session %s", int(cov*100), se.ID))
 					continue
 				}
@@ -306,6 +306,8 @@ type filer struct {
 	v   *tenant.View
 	se  store.Session
 	res *Result
+	// created holds the phials this session made, for rememberAfterRecheck.
+	created *[]store.Phial
 }
 
 func (f filer) confirm(ctx context.Context, p *store.Phial) {
@@ -320,13 +322,17 @@ func (f filer) confirm(ctx context.Context, p *store.Phial) {
 // rememberAfterRecheck remembers a judged candidate unless a phial written
 // earlier in this session already says it: the judge saw the near phials
 // as they were before the session's other candidates were filed.
+// Only those phials count: the judge already said no older phial says it.
 func (f filer) rememberAfterRecheck(ctx context.Context, c Candidate) {
-	near, err := f.v.NearN(ctx, c.Subject, c.Text, nearN)
-	if err == nil {
-		if p := contains(near, c.Text); p != nil {
-			f.confirm(ctx, p)
-			return
+	var mine []store.Phial
+	for _, p := range *f.created {
+		if p.Subject == c.Subject {
+			mine = append(mine, p)
 		}
+	}
+	if p := contains(mine, c.Text); p != nil {
+		f.confirm(ctx, p)
+		return
 	}
 	f.remember(ctx, c)
 }
@@ -346,7 +352,7 @@ func (f filer) propose(ctx context.Context, c Candidate, target *store.Phial, re
 
 func (f filer) remember(ctx context.Context, c Candidate) {
 	prov := store.Provenance{SessionID: f.se.ID, CheckpointID: f.se.CheckpointID, Commit: f.se.Commit, Repo: f.se.Repo, Source: f.se.Source}
-	_, created, err := f.v.Remember(ctx, store.RememberInput{
+	p, created, err := f.v.Remember(ctx, store.RememberInput{
 		Subject: c.Subject, Kind: c.Kind, Text: c.Text, Paths: c.Paths, Description: c.Description,
 		Origin: "extracted", Actor: Actor, Provenance: prov,
 	})
@@ -357,6 +363,9 @@ func (f filer) remember(ctx context.Context, c Candidate) {
 	}
 	if created {
 		f.res.Created++
+		if f.created != nil {
+			*f.created = append(*f.created, *p)
+		}
 	} else {
 		f.res.Confirmed++
 	}

@@ -1686,7 +1686,7 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 		// gone, retracting this one would lose the fact.
 		if keep := RetractKeeps(p.Text); keep != "" {
 			if k, err := s.Get(ctx, keep); err != nil || k.Status != StatusActive {
-				return nil, fmt.Errorf("%w: proposal %s retracts %s as a repeat of %s, which is no longer active", ErrInvalid, id, p.TargetID, keep)
+				return nil, fmt.Errorf("%w: proposal %s retracts %s as a repeat of %s, which is no longer active (superseded or retracted); reject it and run phial dedupe again", ErrInvalid, id, p.TargetID, keep)
 			}
 		}
 		if np, err = s.Retract(ctx, p.TargetID, p.Reason, actor); err != nil {

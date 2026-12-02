@@ -86,9 +86,9 @@ func Judge(ctx context.Context, client LLM, items []JudgeItem) (map[int]Verdict,
 	}
 	var b strings.Builder
 	for i, it := range items {
-		fmt.Fprintf(&b, "CANDIDATE %d: %s\n", i, it.Text)
+		fmt.Fprintf(&b, "CANDIDATE %d: %s\n", i, oneLine(it.Text))
 		for _, p := range it.Near {
-			fmt.Fprintf(&b, "  [%s] (%s, by %s) %s\n", p.ID, p.Kind, author(p), clip(p.Text, 2000))
+			fmt.Fprintf(&b, "  [%s] (%s, by %s) %s\n", p.ID, p.Kind, author(p), clip(oneLine(p.Text), 2000))
 		}
 		b.WriteString("\n")
 	}
@@ -179,4 +179,10 @@ func conflictReason(target *store.Phial, v Verdict, sessionID string) string {
 		b.WriteString(": " + v.Note)
 	}
 	return b.String()
+}
+
+// oneLine folds newlines into spaces, so text in a judge prompt cannot
+// start a line that reads as another candidate or phial.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }

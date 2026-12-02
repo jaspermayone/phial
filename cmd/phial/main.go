@@ -452,7 +452,10 @@ func triageCmd(ctx context.Context, args []string) error {
 	if *apply {
 		mode = "were"
 	}
-	fmt.Printf("%d pending: %d kept as proposals, %d %s rejected and their phial confirmed, %d %s remembered as new phials, %d skipped\n",
-		res.Pending, res.Kept, res.Confirmed, mode, res.New, mode, res.Skipped)
+	fmt.Printf("%d pending: %d kept as proposals, %d %s rejected and their phial confirmed, %d %s remembered as new phials, %d skipped, %d failed\n",
+		res.Pending, res.Kept, res.Confirmed, mode, res.New, mode, res.Skipped, res.Failed)
+	if res.Failed > 0 {
+		return fmt.Errorf("%d proposal(s) failed; they stay pending", res.Failed)
+	}
 	return nil
 }
