@@ -125,7 +125,9 @@ func (h *handlers) getContext(ctx context.Context, _ *mcp.CallToolRequest, a get
 	area := store.CleanSubject(a.Project)
 	if area == "" {
 		var err error
-		area, err = h.v.ResolveProject(ctx, store.ProjectHints{GitRemote: a.GitRemote, Path: a.Path, Name: a.Name})
+		area, err = timed(ctx, func() (string, error) {
+			return h.v.ResolveProject(ctx, store.ProjectHints{GitRemote: a.GitRemote, Path: a.Path, Name: a.Name})
+		})
 		if err != nil {
 			return fail(err)
 		}
@@ -146,7 +148,7 @@ func (h *handlers) getContext(ctx context.Context, _ *mcp.CallToolRequest, a get
 	served = append(served, profile[:min(len(profile), contextProfile)]...)
 
 	if area != "" {
-		sub, err := h.v.GetSubject(ctx, area)
+		sub, err := timed(ctx, func() (*store.Subject, error) { return h.v.GetSubject(ctx, area) })
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return fail(err)
 		}
@@ -170,13 +172,13 @@ func (h *handlers) getContext(ctx context.Context, _ *mcp.CallToolRequest, a get
 		b.WriteString("\n# Project\n\nThis workspace does not match an area. If it is a project, remember its first fact with subject areas/<name> and include the repo in the call; later sessions will then find it.\n")
 	}
 
-	subs, err := h.v.ListSubjects(ctx)
+	subs, err := timed(ctx, func() ([]store.Subject, error) { return h.v.ListSubjects(ctx) })
 	if err != nil {
 		return fail(err)
 	}
 	b.WriteString("\n# Subjects\n\nPath (active phials): description. Use recall, outline or read for any of these.\n\n")
 	b.WriteString(render.Listing(subs))
-	if ps, err := h.v.Proposals(ctx, "", 50); err == nil && len(ps) > 0 {
+	if ps, err := timed(ctx, func() ([]store.Proposal, error) { return h.v.Proposals(ctx, "", 50) }); err == nil && len(ps) > 0 {
 		fmt.Fprintf(&b, "\n%d proposed change(s) wait for review; call review to see them.\n", len(ps))
 	}
 	setResults(ctx, len(served))
@@ -253,7 +255,7 @@ type readArgs struct {
 }
 
 func (h *handlers) read(ctx context.Context, _ *mcp.CallToolRequest, a readArgs) (*mcp.CallToolResult, any, error) {
-	sub, err := h.v.GetSubject(ctx, a.Path)
+	sub, err := timed(ctx, func() (*store.Subject, error) { return h.v.GetSubject(ctx, a.Path) })
 	if err != nil {
 		return fail(err)
 	}

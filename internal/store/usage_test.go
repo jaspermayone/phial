@@ -163,3 +163,24 @@ func TestUsageEmpty(t *testing.T) {
 		t.Errorf("%+v", u)
 	}
 }
+
+func TestUsageWindowEdge(t *testing.T) {
+	s, c := open(t)
+	ctx := context.Background()
+	p := remember(t, s, RememberInput{Subject: "topics/a", Kind: "fact", Text: "edge"})
+	// A receipt at 12:00:00.75 must count in a window that starts at 12:00:00.7.
+	c.t = c.t.Add(750 * time.Millisecond)
+	if err := s.RecordReceipts(ctx, "recall", []string{p.ID}); err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.Usage(ctx, c.t.Add(-50*time.Millisecond), 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Serve.Total != 1 {
+		t.Errorf("serve total = %d, want 1", u.Serve.Total)
+	}
+	if u.Serve.Top == nil || u.Extraction.Sessions == nil {
+		t.Error("empty lists must be empty slices, not nil")
+	}
+}

@@ -23,6 +23,9 @@ func statsCmd(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *top < 1 {
+		return errors.New("--top must be 1 or more")
+	}
 	if *days < 1 {
 		return errors.New("--days must be 1 or more")
 	}
@@ -81,7 +84,7 @@ func printCounts(w io.Writer, title string, cs []store.Count) {
 
 func printUsage(out io.Writer, u *store.Usage, days int) {
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintf(out, "Window: last %d days (since %s)\n", days, u.Since.Format("2006-01-02 15:04 MST"))
+	fmt.Fprintf(out, "Window: last %d days (since %s). Own store only; pools are not included.\n", days, u.Since.Format("2006-01-02 15:04 MST"))
 
 	fmt.Fprintln(out, "\n== Store ==")
 	fmt.Fprintf(out, "active=%d  superseded=%d  retracted=%d\n", u.Store.Active, u.Store.Superseded, u.Store.Retracted)
@@ -122,7 +125,7 @@ func printUsage(out io.Writer, u *store.Usage, days int) {
 	tw.Flush()
 	printCounts(out, "ledger, actor extract", u.Extraction.Ledger)
 
-	fmt.Fprintln(out, "\n== Review ==")
+	fmt.Fprintln(out, "\n== Review (all time) ==")
 	printCounts(out, "proposals by state", u.Review.ByState)
 	fmt.Fprintf(out, "apply rate: %d applied of %d resolved (%s)\n", u.Review.Applied, u.Review.Resolved, pct(u.Review.Applied, u.Review.Resolved))
 	if u.Review.OldestPending != nil {

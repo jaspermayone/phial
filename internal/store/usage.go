@@ -94,14 +94,21 @@ type Usage struct {
 
 // Usage builds the usage report. It only reads: receipts never change
 // ranking (design 7.1 rule 3). since starts the window and top limits the
-// ranked lists. Store counts and the never-served count cover all time.
+// ranked lists. Store counts, the never-served count and the review counts cover
+// all time.
 func (s *Store) Usage(ctx context.Context, since time.Time, top int) (*Usage, error) {
 	if top <= 0 {
 		top = 15
 	}
 	now := s.Now()
 	u := &Usage{Since: since, Until: now}
-	sinceS := ts(since)
+	u.Serve.Top = []Served{}
+	u.Serve.ServedByOrigin = []OriginUse{}
+	u.Extraction.Sessions = []SourceExtraction{}
+	u.Ledger = []LedgerCount{}
+	// A bound without the zone suffix sorts at or before every stored time in that
+	// second, whatever the fraction digits, so the window includes its first second.
+	sinceS := since.UTC().Format("2006-01-02T15:04:05")
 
 	counts := func(q string, args ...any) ([]Count, error) {
 		rows, err := s.db.QueryContext(ctx, q, args...)
@@ -109,7 +116,7 @@ func (s *Store) Usage(ctx context.Context, since time.Time, top int) (*Usage, er
 			return nil, err
 		}
 		defer rows.Close()
-		var out []Count
+		out := []Count{}
 		for rows.Next() {
 			var c Count
 			if err := rows.Scan(&c.Key, &c.Count); err != nil {

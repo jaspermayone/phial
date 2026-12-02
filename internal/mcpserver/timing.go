@@ -12,7 +12,8 @@ import (
 
 // callTimer collects per-call numbers for the tool-call log line.
 type callTimer struct {
-	store   time.Duration // time spent in store reads
+	store   time.Duration // time spent in timed store calls
+	timed   bool          // false when the tool times no store call
 	results int           // result count, -1 when the tool has none
 }
 
@@ -33,6 +34,7 @@ func timeStore(ctx context.Context, f func()) {
 	start := time.Now()
 	f()
 	t.store += time.Since(start)
+	t.timed = true
 }
 
 // setResults records how many results the call returned.
@@ -46,7 +48,8 @@ func setResults(ctx context.Context, n int) {
 //
 //	tool call tool=recall total_ms=12.3 store_ms=9.8 results=7 error=false
 //
-// results is -1 for tools that do not count results. It does not change what
+// results is -1 for tools that do not count results. store_ms is -1 for tools
+// that time no store call (the write tools). It does not change what
 // the tool does or returns. The log lines are the input for any decision on
 // hot and cold storage.
 func logged[A any](name string, fn mcp.ToolHandlerFor[A, any]) mcp.ToolHandlerFor[A, any] {
@@ -58,7 +61,7 @@ func logged[A any](name string, fn mcp.ToolHandlerFor[A, any]) mcp.ToolHandlerFo
 		slog.Info("tool call",
 			"tool", name,
 			"total_ms", float64(time.Since(start).Microseconds())/1000,
-			"store_ms", float64(t.store.Microseconds())/1000,
+			"store_ms", storeMS(t),
 			"results", t.results,
 			"error", failed,
 		)
@@ -75,4 +78,17 @@ func (h *handlers) recallQ(ctx context.Context, q store.Query) (rs []store.Resul
 // receipts is v.RecordReceipts with its time counted as store time.
 func (h *handlers) receipts(ctx context.Context, surface string, rs []store.Result) {
 	timeStore(ctx, func() { h.v.RecordReceipts(ctx, surface, rs) })
+}
+
+// timed runs f and counts its duration as store time.
+func timed[T any](ctx context.Context, f func() (T, error)) (v T, err error) {
+	timeStore(ctx, func() { v, err = f() })
+	return v, err
+}
+
+func storeMS(t *callTimer) float64 {
+	if !t.timed {
+		return -1
+	}
+	return float64(t.store.Microseconds()) / 1000
 }
