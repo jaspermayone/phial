@@ -170,7 +170,7 @@ func conflictReason(target *store.Phial, v Verdict, sessionID string) string {
 	if PersonAuthored(target) {
 		fmt.Fprintf(&b, "session %s disagrees with a phial recorded by %s, which stays until a person decides", sessionID, author(*target))
 	} else {
-		fmt.Fprintf(&b, "session %s, newer than the phial, disagrees with it", sessionID)
+		fmt.Fprintf(&b, "session %s disagrees with this extracted phial", sessionID)
 	}
 	if v.Inference {
 		b.WriteString("; the candidate is an inference, not an observation")

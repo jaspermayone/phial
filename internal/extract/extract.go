@@ -143,11 +143,12 @@ type Result struct {
 }
 
 // Session runs extraction for one session against a view. Each candidate
-// is measured against the phials near it in its subject. A candidate that a
-// phial plainly contains confirms it, and one that shares few words with any
-// is new. The rest go to the judge (judge.go) in one call, which says same,
-// refines, contradicts or new. When the judge fails, the word rule
-// (Classify) decides for them, as it did before the judge.
+// is measured against the phials near it in its subject. A candidate with
+// the exact text of a phial confirms it, and one that shares few words with
+// any is new. The rest go to the judge (judge.go), in batches, which says
+// same, refines, contradicts or new. The word rule is a floor: a "new"
+// verdict on a candidate that restates most of a phial still becomes a
+// proposal. When the judge fails, the word rule (Classify) decides.
 func Session(ctx context.Context, client LLM, v *tenant.View, se store.Session) (Result, error) {
 	var res Result
 	subjects, err := v.ListSubjects(ctx)
@@ -187,7 +188,10 @@ func Session(ctx context.Context, client LLM, v *tenant.View, se store.Session) 
 		if err != nil {
 			return res, err
 		}
-		if p := contains(near, text); p != nil {
+		// Only an exact match skips the judge. A candidate whose words all
+		// sit in a longer phial can still contradict it ("version 16 in
+		// production" against "version 15 in production, 16 in staging").
+		if p := exact(near, text); p != nil {
 			f.confirm(ctx, p)
 			continue
 		}
@@ -197,43 +201,59 @@ func Session(ctx context.Context, client LLM, v *tenant.View, se store.Session) 
 		}
 		f.remember(ctx, c)
 	}
-	if len(gray) == 0 {
-		return res, nil
-	}
-	items := make([]JudgeItem, len(gray))
-	for i, q := range gray {
-		items[i] = JudgeItem{Text: q.c.Text, Near: q.near}
-	}
-	verdicts, err := Judge(ctx, client, items)
-	if err != nil {
-		if ctx.Err() != nil {
-			return res, ctx.Err()
+	for start := 0; start < len(gray); start += judgeBatch {
+		batch := gray[start:min(start+judgeBatch, len(gray))]
+		items := make([]JudgeItem, len(batch))
+		for i, q := range batch {
+			items[i] = JudgeItem{Text: q.c.Text, Near: q.near}
 		}
-		slog.Warn("extract: judge failed; using the word rule", "session", se.ID, "error", err)
-	}
-	for i, q := range gray {
-		vd, ok := verdicts[i]
-		if !ok {
-			f.byWords(ctx, q)
-			continue
-		}
-		res.Judged++
-		target := nearByID(q.near, vd.Target)
-		switch vd.Verdict {
-		case VerdictSame:
-			f.confirm(ctx, target)
-		case VerdictRefines:
-			f.propose(ctx, q.c, target, fmt.Sprintf("refines: %s; extracted from session %s", vd.Note, se.ID))
-		case VerdictContradicts:
-			if f.propose(ctx, q.c, target, conflictReason(target, vd, se.ID)) {
-				res.Conflicts++
+		verdicts, err := Judge(ctx, client, items)
+		if err != nil {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
 			}
-		default:
-			f.remember(ctx, q.c)
+			slog.Warn("extract: judge failed; using the word rule", "session", se.ID, "error", err)
+		}
+		for i, q := range batch {
+			vd, ok := verdicts[i]
+			if !ok {
+				f.byWords(ctx, q)
+				continue
+			}
+			res.Judged++
+			if vd.Inference && vd.Verdict != VerdictSame && vd.Verdict != VerdictContradicts {
+				// An inference is not a fact (prompt rule); the judge caught
+				// one the extractor let through.
+				slog.Info("extract: dropped an inference", "session", se.ID, "text", q.c.Text)
+				res.Dropped++
+				continue
+			}
+			target := nearByID(q.near, vd.Target)
+			switch vd.Verdict {
+			case VerdictSame:
+				f.confirm(ctx, target)
+			case VerdictRefines:
+				f.propose(ctx, q.c, target, fmt.Sprintf("refines: %s; extracted from session %s", vd.Note, se.ID))
+			case VerdictContradicts:
+				if f.propose(ctx, q.c, target, conflictReason(target, vd, se.ID)) {
+					res.Conflicts++
+				}
+			default:
+				// The word rule is a floor the judge cannot lower: a candidate
+				// that restates most of a phial still waits for review.
+				if best, cov, cont := bestByCoverage(q.near, q.c.Text); best != nil && Classify(cov, cont) == "propose" {
+					f.propose(ctx, q.c, best, fmt.Sprintf("judged new but restates %d%% of the phial; extracted from session %s", int(cov*100), se.ID))
+					continue
+				}
+				f.rememberAfterRecheck(ctx, q.c)
+			}
 		}
 	}
 	return res, nil
 }
+
+// judgeBatch is how many gray candidates go to the judge in one call.
+const judgeBatch = 20
 
 // nearN is how many near phials a candidate is measured against.
 const nearN = 5
@@ -243,18 +263,42 @@ type queued struct {
 	near []store.Phial
 }
 
-// contains returns the near phial that already says the candidate, by the
-// word rule's confirm threshold, or nil.
-func contains(near []store.Phial, text string) *store.Phial {
+// exact returns the near phial with exactly this text, or nil.
+func exact(near []store.Phial, text string) *store.Phial {
 	for i := range near {
 		if near[i].Text == text {
 			return &near[i]
 		}
+	}
+	return nil
+}
+
+// contains returns the near phial that already says the candidate, by the
+// word rule's confirm threshold, or nil. Only the fallback uses it.
+func contains(near []store.Phial, text string) *store.Phial {
+	if p := exact(near, text); p != nil {
+		return p
+	}
+	for i := range near {
 		if cov, cont := store.Compare(near[i].Text, text); Classify(cov, cont) == "confirm" {
 			return &near[i]
 		}
 	}
 	return nil
+}
+
+// bestByCoverage returns the near phial whose words the candidate covers
+// most, with its Compare numbers.
+func bestByCoverage(near []store.Phial, text string) (*store.Phial, float64, float64) {
+	var best *store.Phial
+	bestCov, bestCont := -1.0, 0.0
+	for i := range near {
+		cov, cont := store.Compare(near[i].Text, text)
+		if cov > bestCov {
+			best, bestCov, bestCont = &near[i], cov, cont
+		}
+	}
+	return best, bestCov, bestCont
 }
 
 // filer writes one session's outcomes and counts them.
@@ -267,8 +311,24 @@ type filer struct {
 func (f filer) confirm(ctx context.Context, p *store.Phial) {
 	if _, err := f.v.ConfirmAs(ctx, p.ID, Actor); err != nil {
 		slog.Warn("extract: confirm failed", "session", f.se.ID, "error", err)
+		f.res.Dropped++
+		return
 	}
 	f.res.Confirmed++
+}
+
+// rememberAfterRecheck remembers a judged candidate unless a phial written
+// earlier in this session already says it: the judge saw the near phials
+// as they were before the session's other candidates were filed.
+func (f filer) rememberAfterRecheck(ctx context.Context, c Candidate) {
+	near, err := f.v.NearN(ctx, c.Subject, c.Text, nearN)
+	if err == nil {
+		if p := contains(near, c.Text); p != nil {
+			f.confirm(ctx, p)
+			return
+		}
+	}
+	f.remember(ctx, c)
 }
 
 func (f filer) propose(ctx context.Context, c Candidate, target *store.Phial, reason string) bool {
@@ -302,19 +362,14 @@ func (f filer) remember(ctx context.Context, c Candidate) {
 	}
 }
 
-// byWords is the rule from before the judge: compare with the near phial
-// whose words the candidate covers most.
+// byWords is the rule from before the judge, for when the judge fails.
 func (f filer) byWords(ctx context.Context, q queued) {
-	var best *store.Phial
-	bestCov, bestCont := -1.0, 0.0
-	for i := range q.near {
-		cov, cont := store.Compare(q.near[i].Text, q.c.Text)
-		if cov > bestCov {
-			best, bestCov, bestCont = &q.near[i], cov, cont
-		}
+	if p := contains(q.near, q.c.Text); p != nil {
+		f.confirm(ctx, p)
+		return
 	}
-	if best != nil && Classify(bestCov, bestCont) == "propose" {
-		f.propose(ctx, q.c, best, fmt.Sprintf("extracted from session %s; restates %d%% of the phial", f.se.ID, int(bestCov*100)))
+	if best, cov, cont := bestByCoverage(q.near, q.c.Text); best != nil && Classify(cov, cont) == "propose" {
+		f.propose(ctx, q.c, best, fmt.Sprintf("extracted from session %s; restates %d%% of the phial", f.se.ID, int(cov*100)))
 		return
 	}
 	f.remember(ctx, q.c)

@@ -41,6 +41,7 @@ type DedupeResult struct {
 	Duplicates int // retract proposals filed, or that would be filed
 	Conflicts  int
 	Long       int // phials past LongAt
+	Failed     int // pairs the judge call failed for
 }
 
 // DedupeOptions controls one pass.
@@ -97,6 +98,19 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 			}
 		}
 	}
+	// A phial that already has a pending proposal is left alone, so two
+	// runs cannot file retracts for both phials of one pair.
+	pending := map[string]bool{}
+	ps, err := v.Proposals(ctx, "pending", 10000)
+	if err != nil {
+		return res, err
+	}
+	for _, p := range ps {
+		pending[p.TargetID] = true
+		if keep := store.RetractKeeps(p.Text); p.Action == "retract" && keep != "" {
+			pending[keep] = true
+		}
+	}
 	for _, subject := range subjects {
 		rs, err := v.Recall(ctx, store.Query{Subject: subject, Exact: true, All: true})
 		if err != nil {
@@ -124,7 +138,12 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 			batch := pairs[start:min(start+dedupeBatch, len(pairs))]
 			verdicts, err := judgePairs(ctx, client, batch)
 			if err != nil {
-				return res, fmt.Errorf("%s: %w", subject, err)
+				if ctx.Err() != nil {
+					return res, ctx.Err()
+				}
+				res.Failed += len(batch)
+				logf("failed   %s: %d pair(s) not judged: %v", subject, len(batch), err)
+				continue
 			}
 			res.Pairs += len(batch)
 			for i, pr := range batch {
@@ -138,7 +157,7 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 					continue
 				}
 				keep, drop := choose(pr, vd.Verdict)
-				if dropped[keep.ID] || dropped[drop.ID] {
+				if dropped[keep.ID] || dropped[drop.ID] || pending[keep.ID] || pending[drop.ID] {
 					continue
 				}
 				dropped[drop.ID] = true

@@ -412,8 +412,8 @@ func dedupeCmd(ctx context.Context, args []string) error {
 	if *apply {
 		mode = "filed"
 	}
-	fmt.Printf("%d subject(s), %d close pair(s) judged: %d retract proposal(s) %s, %d conflict(s) and %d long phial(s) listed for a person\n",
-		res.Subjects, res.Pairs, res.Duplicates, mode, res.Conflicts, res.Long)
+	fmt.Printf("%d subject(s), %d close pair(s) judged, %d failed: %d retract proposal(s) %s, %d conflict(s) and %d long phial(s) listed for a person\n",
+		res.Subjects, res.Pairs, res.Failed, res.Duplicates, mode, res.Conflicts, res.Long)
 	return nil
 }
 

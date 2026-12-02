@@ -323,23 +323,27 @@ phials nearest to it in its subject by words: *coverage* is the share of a phial
 candidate has, *containment* the share of the candidate's words the phial has (stopwords left out
 of both).
 
-1. Containment at 0.9 or more against any near phial: the phial already says it, so the candidate
-   confirms that phial.
+1. The exact text of a near phial: the candidate confirms that phial.
 2. Coverage under 0.3 and containment under 0.5 against every near phial: the candidate is a
    different fact and becomes a new phial.
 3. Everything else is the gray zone. Word overlap cannot tell a rewording from a new detail or
-   from a contradiction there, so a **judge** (one more model call per session, for all of the
-   session's gray candidates together) compares meaning and gives one verdict:
+   from a contradiction there, so a **judge** (one more model call per 20 gray candidates)
+   compares meaning and gives one verdict. A candidate whose words all sit in a longer phial goes
+   to the judge too, because it can still contradict that phial.
 
 | Verdict | Result |
 | --- | --- |
 | `same` | The phial is confirmed. A rewording is `same`. |
 | `refines` | A supersede **proposal**: the candidate adds a concrete value, name, path, date or reason. |
 | `contradicts` | A supersede proposal whose reason starts with `CONFLICT:`. When the phial was recorded on purpose (origin `authored` or `imported`), the reason names who recorded it. When the candidate is an inference, the reason says so. |
-| `new` | A new phial. |
+| `new` | A new phial, after a check against phials filed earlier in the same session. |
 
-When the judge call fails, the word rule from before decides for those candidates: coverage at 0.7
-or more files a proposal, anything else is a new phial. Why the judge: on 2026-12-02 most of the
+The word rule is a floor: a `new` verdict on a candidate with coverage of 0.7 or more still files
+a proposal. A candidate the judge marks as an inference is dropped unless the verdict is `same` or
+`contradicts`.
+
+When the judge call fails, the word rule from before decides for those candidates: containment at
+0.9 or more confirms, coverage at 0.7 or more files a proposal, anything else is a new phial. Why the judge: on 2026-12-02 most of the
 50 pending proposals were rewordings of re-extracted memory notes, and a long imported phial that
 shares words with everything hid closer siblings from the single nearest-phial check, so the same
 fact was filed again as new phials.
@@ -347,11 +351,14 @@ fact was filed again as new phials.
 `review` (MCP) and the Proposals page (UI) list proposals with a diff; apply supersedes the
 target, reject keeps it. Both are ledger rows.
 
-A proposal is a `supersede` (the default) or a `retract`. A retract names the phial that the
-target repeats, with a reason, and apply retracts the target. Only `phial dedupe` files retracts.
+A proposal is a `supersede` (the default) or a `retract`. A retract's text is `Repeats <id>:
+<text>`, naming the phial it keeps, and apply retracts the target. Apply refuses when the kept
+phial is no longer active, so the fact is never lost. Only `phial dedupe` files retracts.
 
 Clean-up commands, all dry runs unless `--apply` is given:
 
+- Neither triage touches a retract or a proposal whose reason starts with `CONFLICT:`. Those
+  wait for a person.
 - `phial review-triage --judge` re-sorts pending proposals by meaning: `same` rejects the proposal
   and confirms the phial, `new` rejects it and remembers the text as a new phial, `refines` and
   `contradicts` stay for a person. Without `--judge` it uses the word rule.
@@ -359,7 +366,8 @@ Clean-up commands, all dry runs unless `--apply` is given:
   words. For a duplicate it files a retract proposal for the phial that adds nothing. It keeps a
   phial recorded on purpose over an extracted one, then the longer text. It lists conflicts and
   phials longer than 1,500 characters (split candidates) for a person and changes nothing for
-  them. Shared pools are left alone.
+  them. Shared pools, and phials that already have a pending proposal, are left alone. A failed
+  judge call skips its batch and the pass goes on.
 
 ## 8. Write path: sessions
 

@@ -507,3 +507,26 @@ func TestProposeRetract(t *testing.T) {
 		t.Fatalf("after apply: %+v", got)
 	}
 }
+
+func TestRetractRefusedWhenKeeperGone(t *testing.T) {
+	s, _ := open(t)
+	ctx := context.Background()
+	keep, _, _ := s.Remember(ctx, RememberInput{Subject: "areas/x", Kind: "fact", Text: "x runs on alastor"})
+	dup, _, _ := s.Remember(ctx, RememberInput{Subject: "areas/x", Kind: "fact", Text: "x is on alastor"})
+	pr, err := s.Propose(ctx, Proposal{Action: "retract", TargetID: dup.ID, Text: "Repeats " + keep.ID + ": " + keep.Text, Reason: "duplicate of " + keep.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Retract(ctx, keep.ID, "moved", "jsp"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Resolve(ctx, pr.ID, true, "jsp"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("applied a retract whose keeper is gone: %v", err)
+	}
+	if got, _ := s.Get(ctx, dup.ID); got.Status != StatusActive {
+		t.Fatal("the last copy of the fact was retracted")
+	}
+	if RetractKeeps("Repeats ph_abc: text") != "ph_abc" || RetractKeeps("other") != "" {
+		t.Fatal("RetractKeeps")
+	}
+}

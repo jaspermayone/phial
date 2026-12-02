@@ -1539,6 +1539,20 @@ type Proposal struct {
 	Pool       string    `json:"pool,omitempty"`
 }
 
+// RetractKeeps returns the phial a retract proposal keeps, from its text
+// "Repeats ph_x: ...", or "".
+func RetractKeeps(text string) string {
+	rest, ok := strings.CutPrefix(text, "Repeats ")
+	if !ok {
+		return ""
+	}
+	id, _, ok := strings.Cut(rest, ":")
+	if !ok || !strings.HasPrefix(id, "ph_") {
+		return ""
+	}
+	return id
+}
+
 // Propose queues a change to target for review: a supersede with text (the
 // default), or a retract, where text names what the target repeats and
 // reason says why.
@@ -1668,6 +1682,13 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 	state := "rejected"
 	var np *Phial
 	if apply && p.Action == "retract" {
+		// A retract keeps another phial ("Repeats ph_x: ..."). If that one is
+		// gone, retracting this one would lose the fact.
+		if keep := RetractKeeps(p.Text); keep != "" {
+			if k, err := s.Get(ctx, keep); err != nil || k.Status != StatusActive {
+				return nil, fmt.Errorf("%w: proposal %s retracts %s as a repeat of %s, which is no longer active", ErrInvalid, id, p.TargetID, keep)
+			}
+		}
 		if np, err = s.Retract(ctx, p.TargetID, p.Reason, actor); err != nil {
 			return nil, err
 		}
@@ -1714,17 +1735,29 @@ func (s *Store) Near(ctx context.Context, subject, text string) (*Phial, float64
 }
 
 // NearN returns up to n active phials in subject that share words with
-// text, best full-text match first. Extraction's judge sees all of them, so
+// text, closest by words first. Extraction's judge sees all of them, so
 // a long phial that shares many words with everything cannot hide a closer
 // sibling, as Near's single pick can.
 func (s *Store) NearN(ctx context.Context, subject, text string, n int) ([]Phial, error) {
-	rs, err := s.Recall(ctx, Query{Text: text, Subject: subject, Exact: true, Limit: n})
+	// Recall orders by rank (freshness and trust too), so take a wider set
+	// and keep the n closest by words: an old phial must not drop out.
+	rs, err := s.Recall(ctx, Query{Text: text, Subject: subject, Exact: true, Limit: max(4*n, 20)})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Phial, 0, len(rs))
+	type scored struct {
+		p     Phial
+		score float64
+	}
+	all := make([]scored, 0, len(rs))
 	for _, r := range rs {
-		out = append(out, *r.Phial)
+		cov, cont := Compare(r.Text, text)
+		all = append(all, scored{*r.Phial, max(cov, cont)})
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].score > all[j].score })
+	out := make([]Phial, 0, min(n, len(all)))
+	for _, x := range all[:min(n, len(all))] {
+		out = append(out, x.p)
 	}
 	return out, nil
 }

@@ -3,6 +3,7 @@ package extract
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/jaspermayone/phial/internal/store"
 	"github.com/jaspermayone/phial/internal/tenant"
@@ -27,7 +28,7 @@ func Triage(ctx context.Context, v *tenant.View, apply bool, log func(string, ..
 	}
 	res.Pending = len(ps)
 	for _, p := range ps {
-		if p.Target == nil || p.Target.Text == "" {
+		if !triageable(p) {
 			res.Skipped++
 			continue
 		}
@@ -85,7 +86,7 @@ func TriageJudge(ctx context.Context, client LLM, v *tenant.View, apply bool, lo
 	res.Pending = len(ps)
 	var todo []store.Proposal
 	for _, p := range ps {
-		if p.Action != "supersede" || p.Target == nil || p.Target.Text == "" {
+		if !triageable(p) {
 			res.Skipped++
 			continue
 		}
@@ -103,7 +104,7 @@ func TriageJudge(ctx context.Context, client LLM, v *tenant.View, apply bool, lo
 		}
 		for i, p := range batch {
 			vd, ok := verdicts[i]
-			if !ok {
+			if !ok || (vd.Inference && vd.Verdict == VerdictNew) {
 				res.Skipped++
 				continue
 			}
@@ -117,10 +118,11 @@ func TriageJudge(ctx context.Context, client LLM, v *tenant.View, apply bool, lo
 					continue
 				}
 				if _, err := v.Resolve(ctx, p.ID, false); err != nil {
-					return res, fmt.Errorf("reject %s: %w", p.ID, err)
+					log("%s: reject failed: %v", p.ID, err)
+					continue
 				}
 				if _, err := v.ConfirmAs(ctx, p.TargetID, Actor); err != nil {
-					return res, fmt.Errorf("confirm %s: %w", p.TargetID, err)
+					log("%s: confirm of %s failed: %v", p.ID, p.TargetID, err)
 				}
 			default:
 				res.New++
@@ -128,17 +130,26 @@ func TriageJudge(ctx context.Context, client LLM, v *tenant.View, apply bool, lo
 					continue
 				}
 				if _, err := v.Resolve(ctx, p.ID, false); err != nil {
-					return res, fmt.Errorf("reject %s: %w", p.ID, err)
+					log("%s: reject failed: %v", p.ID, err)
+					continue
 				}
 				if _, _, err := v.Remember(ctx, store.RememberInput{
 					Subject: p.Subject, Kind: p.Kind, Text: p.Text, Paths: p.Paths,
 					Origin: "extracted", Actor: Actor,
 					Provenance: store.Provenance{SessionID: p.SessionID, Source: "judge triage of " + p.ID},
 				}); err != nil {
-					return res, fmt.Errorf("remember for %s: %w", p.ID, err)
+					log("%s: remember failed: %v", p.ID, err)
 				}
 			}
 		}
 	}
 	return res, nil
+}
+
+// triageable reports whether a triage pass may resolve a proposal: a
+// supersede of an active phial. Retracts (from dedupe) and CONFLICT
+// proposals always wait for a person.
+func triageable(p store.Proposal) bool {
+	return p.Action == "supersede" && !strings.HasPrefix(p.Reason, "CONFLICT:") &&
+		p.Target != nil && p.Target.Text != "" && p.Target.Status == store.StatusActive
 }

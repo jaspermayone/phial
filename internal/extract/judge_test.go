@@ -248,3 +248,127 @@ func TestChoosePrefersRecordedThenLonger(t *testing.T) {
 		t.Fatal("containment decides first")
 	}
 }
+
+func TestContainedContradictionReachesJudge(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	p := seed(t, v, "authored", "postgres version 15 runs in production; postgres version 16 runs in staging")
+	f := &fakeLLM{
+		cands:    []Candidate{{Text: "postgres version 16 runs in production", Subject: "areas/phial", Kind: "fact"}},
+		verdicts: map[string]string{"postgres": VerdictContradicts},
+	}
+	res, err := Session(ctx, f, v, session())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Conflicts != 1 || res.Confirmed != 0 {
+		t.Fatalf("result = %+v; a contradiction made of the phial's words was confirmed", res)
+	}
+	ps, _ := v.Proposals(ctx, "pending", 10)
+	if len(ps) != 1 || ps[0].TargetID != p.ID {
+		t.Fatalf("proposals = %+v", ps)
+	}
+}
+
+func TestJudgeNewCannotLowerWordRule(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	seed(t, v, "extracted", "phial deploys to alastor with docker compose and Traefik")
+	f := &fakeLLM{
+		cands:    []Candidate{{Text: "phial deploys to remus with docker compose and Traefik", Subject: "areas/phial", Kind: "fact"}},
+		verdicts: map[string]string{"remus": VerdictNew},
+	}
+	res, err := Session(ctx, f, v, session())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Proposed != 1 || res.Created != 0 {
+		t.Fatalf("result = %+v; a judged-new restatement skipped review", res)
+	}
+}
+
+type inferenceLLM struct{ fakeLLM }
+
+func (f *inferenceLLM) Complete(ctx context.Context, system, user string, n int) (string, error) {
+	if system == judgeSystem {
+		return `[{"i":0,"verdict":"new","inference":true}]`, nil
+	}
+	return f.fakeLLM.Complete(ctx, system, user, n)
+}
+
+func TestJudgedInferenceIsDropped(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	seed(t, v, "extracted", "phial CI runs gofmt, vet and race tests on GitHub Actions")
+	f := &inferenceLLM{fakeLLM{cands: []Candidate{{Text: "phial has no deploy CI on GitHub Actions", Subject: "areas/phial", Kind: "fact"}}}}
+	res, err := Session(ctx, f, v, session())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Created != 0 || res.Dropped != 1 {
+		t.Fatalf("result = %+v; an inference became a phial", res)
+	}
+}
+
+func TestTriageLeavesRetractsAndConflicts(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	a := seed(t, v, "authored", "phial deploys to alastor")
+	b := seed(t, v, "extracted", "phial is deployed on the alastor VPS")
+	if _, err := v.Propose(ctx, store.Proposal{Action: "retract", TargetID: b.ID, Text: "Repeats " + a.ID + ": " + a.Text, Reason: "duplicate of " + a.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Propose(ctx, store.Proposal{TargetID: a.ID, Text: "phial deploys to nymphadora", Reason: "CONFLICT: test"}); err != nil {
+		t.Fatal(err)
+	}
+	logf := func(string, ...any) {}
+	res, err := Triage(ctx, v, true, logf)
+	if err != nil || res.Skipped != 2 {
+		t.Fatalf("Triage = %+v, %v", res, err)
+	}
+	f := &fakeLLM{verdicts: map[string]string{"phial": VerdictNew}}
+	res, err = TriageJudge(ctx, f, v, true, logf)
+	if err != nil || res.Skipped != 2 || f.calls["judge"] != 0 {
+		t.Fatalf("TriageJudge = %+v, %v, judge calls %d", res, err, f.calls["judge"])
+	}
+	if ps, _ := v.Proposals(ctx, "pending", 10); len(ps) != 2 {
+		t.Fatalf("a triage resolved a retract or a conflict: %d pending", len(ps))
+	}
+}
+
+func TestTriageJudge(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	a := seed(t, v, "extracted", "phial-client syncs every 5 minutes")
+	b := seed(t, v, "extracted", "phial-client keeps tokens in client.toml")
+	pa, _ := v.Propose(ctx, store.Proposal{TargetID: a.ID, Text: "phial-client sync runs every five minutes", Reason: "restates"})
+	pb, _ := v.Propose(ctx, store.Proposal{TargetID: b.ID, Text: "phial-client keeps OAuth tokens in client.toml under [auth]", Reason: "restates"})
+	f := &fakeLLM{verdicts: map[string]string{"five minutes": VerdictSame, "OAuth": VerdictRefines}}
+	res, err := TriageJudge(ctx, f, v, true, func(string, ...any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Confirmed != 1 || res.Kept != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if got, _ := v.Proposals(ctx, "pending", 10); len(got) != 1 || got[0].ID != pb.ID {
+		t.Fatalf("pending = %+v, want only %s", got, pb.ID)
+	}
+	_ = pa
+}
+
+func TestDedupeRepeatRunFilesNothingNew(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	seed(t, v, "extracted", "phial-client sync runs every 5 minutes through launchd on remus")
+	seed(t, v, "extracted", "Run phial-client sync every 5 minutes through launchd on remus")
+	if _, err := Dedupe(ctx, &fakeLLM{pairs: map[int]string{0: PairAContains}}, v, DedupeOptions{Apply: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Dedupe(ctx, &fakeLLM{pairs: map[int]string{0: PairBContains}}, v, DedupeOptions{Apply: true}); err != nil {
+		t.Fatal(err)
+	}
+	if ps, _ := v.Proposals(ctx, "pending", 10); len(ps) != 1 {
+		t.Fatalf("%d pending retracts after two runs, want 1", len(ps))
+	}
+}
