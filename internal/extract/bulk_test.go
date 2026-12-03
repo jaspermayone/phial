@@ -134,13 +134,22 @@ func TestReviewBulkFilters(t *testing.T) {
 	}
 
 	// A cancelled context resolves nothing and returns its error.
+	// Ctrl-C after the first resolve stops the pass before the next one.
 	cctx, cancel := context.WithCancel(ctx)
-	cancel()
-	if res, err := ReviewBulk(cctx, v, BulkOptions{By: "dedupe", Accept: true, Apply: true}); err == nil || res.Done != 0 {
+	defer cancel()
+	logs := 0
+	res, err := ReviewBulk(cctx, v, BulkOptions{By: "dedupe", Action: "retract", Accept: true, Apply: true,
+		Log: func(string, ...any) {
+			logs++
+			if logs == 2 { // the second proposal is listed after the first resolved
+				cancel()
+			}
+		}})
+	if err == nil || res.Done != 1 || res.Selected != 2 {
 		t.Fatalf("cancelled: %+v %v", res, err)
 	}
-	if ps, _ := v.Proposals(ctx, "pending", 10); len(ps) != 3 {
-		t.Fatalf("cancelled run resolved proposals: %d pending", len(ps))
+	if ps, _ := v.Proposals(ctx, "pending", 10); len(ps) != 2 {
+		t.Fatalf("cancelled run: %d pending, want 2", len(ps))
 	}
 }
 

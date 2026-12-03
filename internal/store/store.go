@@ -1710,7 +1710,11 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 		// A retract keeps another phial ("Repeats ph_x: ..."). If that one is
 		// gone, retracting this one would lose the fact.
 		if keep := RetractKeeps(p.Text); keep != "" {
-			if k, err := s.Get(ctx, keep); err != nil || k.Status != StatusActive {
+			k, err := s.Get(ctx, keep)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return nil, err
+			}
+			if err != nil || k.Status != StatusActive {
 				return nil, fmt.Errorf("%w: proposal %s retracts %s as a repeat of %s, which is no longer active (superseded or retracted); reject it and run phial dedupe again", ErrInvalid, id, p.TargetID, keep)
 			}
 		}

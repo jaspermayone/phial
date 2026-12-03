@@ -547,6 +547,7 @@ func bulkCmd(ctx context.Context, args []string) error {
 	}
 	res, err := extract.ReviewBulk(ctx, v, o)
 	if err != nil {
+		fmt.Printf("stopped: %d selected so far, %d resolved, %d failed\n", res.Selected, res.Done, res.Failed)
 		return err
 	}
 	if res.Selected == 0 {
