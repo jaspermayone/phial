@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -49,6 +50,10 @@ Usage:
   phial dedupe [--user ID] [--subject S] [--apply]
                                        find phials that repeat each other; --apply files
                                        retract proposals for review, it retracts nothing
+  phial review-bulk --by NAME --do apply|reject [--user ID] [--action A]
+                    [--match RE] [--exclude RE] [--apply]
+                                       apply or reject every pending proposal from one
+                                       proposer whose reason matches; lists without --apply
   phial users                          list identities that have a store
   phial rank-report [--user ID] [--limit N]
   phial stats [--user ID] [--days N] [--top N] [--json]
@@ -79,6 +84,8 @@ func main() {
 		err = triageCmd(ctx, os.Args[2:])
 	case "dedupe":
 		err = dedupeCmd(ctx, os.Args[2:])
+	case "review-bulk":
+		err = bulkCmd(ctx, os.Args[2:])
 	case "users":
 		err = users()
 	case "rank-report":
@@ -492,6 +499,65 @@ func dedupeCmd(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("%d subject(s), %d close pair(s) judged, %d failed: %d retract proposal(s) %s, %d conflict(s) and %d long phial(s) listed for a person\n",
 		res.Subjects, res.Pairs, res.Failed, res.Duplicates, mode, res.Conflicts, res.Long)
+	return nil
+}
+
+func bulkCmd(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("review-bulk", flag.ContinueOnError)
+	user := userFlag(fs)
+	by := fs.String("by", "", "proposer to match, e.g. dedupe (required)")
+	do := fs.String("do", "", "apply or reject (required)")
+	action := fs.String("action", "", "only supersede or only retract proposals")
+	match := fs.String("match", "", "only proposals whose reason matches this regexp")
+	exclude := fs.String("exclude", "", "skip proposals whose reason matches this regexp")
+	apply := fs.Bool("apply", false, "resolve the proposals; without it only list")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *by == "" {
+		return fmt.Errorf("review-bulk: --by is required")
+	}
+	if *do != "apply" && *do != "reject" {
+		return fmt.Errorf("review-bulk: --do must be apply or reject")
+	}
+	if *action != "" && *action != "supersede" && *action != "retract" {
+		return fmt.Errorf("review-bulk: --action must be supersede or retract")
+	}
+	o := extract.BulkOptions{By: *by, Action: *action, Accept: *do == "apply", Apply: *apply,
+		Log: func(f string, a ...any) { fmt.Printf("  "+f+"\n", a...) }}
+	var err error
+	if *match != "" {
+		if o.Match, err = regexp.Compile(*match); err != nil {
+			return fmt.Errorf("review-bulk: --match: %w", err)
+		}
+	}
+	if *exclude != "" {
+		if o.Exclude, err = regexp.Compile(*exclude); err != nil {
+			return fmt.Errorf("review-bulk: --exclude: %w", err)
+		}
+	}
+	cfg, m, err := manager()
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	v, err := viewFor(cfg, m, *user)
+	if err != nil {
+		return err
+	}
+	res, err := extract.ReviewBulk(ctx, v, o)
+	if err != nil {
+		return err
+	}
+	done := map[string]string{"apply": "applied", "reject": "rejected"}[*do]
+	if *apply {
+		fmt.Printf("%d pending, %d selected: %d %s, %d failed\n", res.Pending, res.Selected, res.Done, done, res.Failed)
+	} else {
+		fmt.Printf("%d pending, %d selected: %d would be %s (dry run)\n", res.Pending, res.Selected, res.Selected, done)
+	}
+	if res.Failed > 0 {
+		return fmt.Errorf("%d proposal(s) failed; they stay pending", res.Failed)
+	}
 	return nil
 }
 
