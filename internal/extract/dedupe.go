@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jaspermayone/phial/internal/llm"
 	"github.com/jaspermayone/phial/internal/store"
@@ -17,10 +18,13 @@ const DedupeActor = "dedupe"
 // when either covers this share of the other's content words.
 const dedupePairAt = 0.5
 
-// LongAt is the text length past which a phial is listed as a split
+// LongAt is the text length in characters past which a phial is listed as a split
 // candidate: a long phial shares words with every fact in its subject, so
 // it absorbs confirmations that belong to narrower phials.
 const LongAt = 1500
+
+// isLong reports whether a phial's text is past LongAt characters.
+func isLong(p store.Phial) bool { return utf8.RuneCountInString(p.Text) > LongAt }
 
 // dedupeBatch is how many pairs go to the judge in one call.
 const dedupeBatch = 25
@@ -127,9 +131,9 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 		}
 		res.Subjects++
 		for _, p := range ps {
-			if len(p.Text) > LongAt {
+			if isLong(p) {
 				res.Long++
-				logf("long     %s %s: %d chars; split it into one fact per phial", p.ID, subject, len(p.Text))
+				logf("long     %s %s: %d characters; split it into one fact per phial", p.ID, subject, utf8.RuneCountInString(p.Text))
 			}
 		}
 		pairs := closePairs(ps)
@@ -184,11 +188,18 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 }
 
 // closePairs lists the pairs in one subject that share enough words for the
-// judge to look at.
+// judge to look at. A phial past LongAt is never paired with a shorter
+// one: it contains many focused phials, and keeping it while retracting
+// them would leave recall one long, often stale, text in place of several
+// precise ones. Long phials are listed to split instead. Two long phials
+// are still paired, so a long copy of a long phial is found.
 func closePairs(ps []store.Phial) []pair {
 	var out []pair
 	for i := range ps {
 		for j := i + 1; j < len(ps); j++ {
+			if isLong(ps[i]) != isLong(ps[j]) {
+				continue
+			}
 			cov, cont := store.Compare(ps[i].Text, ps[j].Text)
 			if cov >= dedupePairAt || cont >= dedupePairAt {
 				out = append(out, pair{ps[i], ps[j]})
