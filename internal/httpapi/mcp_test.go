@@ -63,11 +63,11 @@ func (w *wire) sent(method string) bool {
 }
 
 // TestMCPProtocolVersions connects go-sdk clients at protocol revisions
-// 2026-07-28 and 2025-11-25 to the real handler, with auth on and with auth
+// 2026-07-28, 2025-11-25 and 2025-03-26 to the real handler, with auth on and with auth
 // off. Each client must reach the tools.
 func TestMCPProtocolVersions(t *testing.T) {
 	for _, mode := range []string{"token", "none"} {
-		for _, version := range []string{"2026-07-28", "2025-11-25"} {
+		for _, version := range []string{"2026-07-28", "2025-11-25", "2025-03-26"} {
 			t.Run(mode+"/"+version, func(t *testing.T) {
 				srv, m := server(t, mode)
 				ctx := context.Background()
@@ -108,7 +108,7 @@ func TestMCPProtocolVersions(t *testing.T) {
 						t.Errorf("discover supportedVersions = %v, want 2025-11-25 in it", d.SupportedVersions)
 					}
 				} else if !w.sent("initialize") || w.sent("server/discover") {
-					t.Fatalf("2025-11-25 handshake sent %v, want initialize and no server/discover", w.methods)
+					t.Fatalf("%s handshake sent %v, want initialize and no server/discover", version, w.methods)
 				}
 
 				tools, err := cs.ListTools(ctx, nil)
