@@ -384,6 +384,68 @@ Clean-up commands, all dry runs unless `--apply` is given:
 - Applying a retract retracts the phial and marks the proposal in one transaction. A proposal
   is only marked when it is still pending, so two reviews of one proposal cannot both win.
 
+### 7.3 MCP transport
+
+The server serves MCP at `/mcp` over streamable HTTP, with the go-sdk handler in stateless mode
+(`internal/mcpserver`). It speaks protocol revision 2026-07-28 and the older streamable HTTP
+revisions down to 2025-03-26, and the tests cover 2026-07-28, 2025-11-25 and 2025-03-26. It does
+not serve the HTTP+SSE transport of 2024-11-05. The go-sdk accepts 2026-07-28 only from a stateless handler. A stateful handler makes
+each client negotiate down to 2025-11-25.
+
+Stateless means that each POST is one complete exchange. The SDK opens a temporary session for
+the request and closes it when the response ends. The server sets no `Mcp-Session-Id`, and it
+answers GET and DELETE with 405. Thus there is no standalone SSE stream, no resumability and no
+server-to-client request that waits for a later answer.
+
+A client at 2026-07-28 starts with `server/discover` and sends the protocol version in the `_meta`
+of each request:
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client (2026-07-28)
+  participant G as guard (auth, identity)
+  participant H as /mcp handler (stateless)
+  C->>G: POST server/discover, MCP-Protocol-Version 2026-07-28
+  G->>H: request with identity
+  H-->>C: supportedVersions, capabilities, instructions, cacheScope private
+  C->>G: POST tools/call recall, _meta protocolVersion 2026-07-28
+  G->>H: request with identity
+  H-->>C: result
+```
+
+A client at 2025-11-25 or older still uses the `initialize` handshake. The handler answers it
+without a session ID. The client then sends each request with its `MCP-Protocol-Version` header.
+Its GET for the standalone stream gets 405, which the transport spec permits, and it continues
+without that stream:
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client (2025-11-25)
+  participant H as /mcp handler (stateless)
+  C->>H: POST initialize, protocolVersion 2025-11-25
+  H-->>C: result, no Mcp-Session-Id
+  C->>H: POST notifications/initialized
+  H-->>C: 202
+  C->>H: GET (standalone SSE stream)
+  H-->>C: 405 Method Not Allowed
+  C->>H: POST tools/call, MCP-Protocol-Version 2025-11-25
+  H-->>C: result
+```
+
+Rules:
+
+- The guard in `internal/httpapi` puts an identity on each request before the handler sees it.
+  The handler keeps one MCP server per identity, because a tool handler does not see the request.
+  The cache also saves work: a new server costs about 0.9 ms and 0.7 MB (`BenchmarkNew`), and the
+  SDK asks for a server on each request.
+- Each cacheable result (`server/discover` and the list results) carries `cacheScope: private`
+  and `ttlMs: 0`. Only the caller's own client can cache it.
+- With auth off, the SDK's DNS-rebinding guard stays on. With auth on, it is off, because the
+  bearer token does that work.
+- Before 2026-12, the handler was stateful, and a keep-alive loop pinged each session every 30
+  seconds. The loop kept the idle standalone SSE stream busy, because Claude Code cut that stream
+  after 720 seconds on 2026-11-01. The stateless handler has no such stream, so the loop is gone.
+
 ## 8. Write path: sessions
 
 ```mermaid
@@ -591,6 +653,7 @@ when it is installed and a word search otherwise. 6 is in progress in `jaspermay
 | 2026-10-31 | One store per user; only allowed users get one. Shared pools with members and readers, config-managed. |
 | 2026-10-31 | Every phial records its author, and every write is a ledger row with before and after text. |
 | 2026-10-31 | phial reuses the Authentik provider `lard` (client id `lard`) rather than a new provider. |
+| 2026-12-03 | Serve MCP statelessly at protocol revision 2026-07-28, and keep the older revisions for older clients. |
 
 ## 14. Open questions
 
