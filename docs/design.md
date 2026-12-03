@@ -249,6 +249,8 @@ The server exposes MCP and HTTP. The MCP tools:
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
 | `review` | List, apply or reject pending proposals. |
 
+The server also serves three skills with the longer procedures (section 7.4).
+
 Each read records a receipt. `phial stats` (alias `phial vitality`) is a read-only report on use and
 health. It shows the most served phials, the active phials that agents never get (candidates to
 retract or to rewrite with better paths), how many extracted phials are ever served, extraction and
@@ -445,6 +447,52 @@ Rules:
 - Before 2026-12, the handler was stateful, and a keep-alive loop pinged each session every 30
   seconds. The loop kept the idle standalone SSE stream busy, because Claude Code cut that stream
   after 720 seconds on 2026-11-01. The stateless handler has no such stream, so the loop is gone.
+
+### 7.4 Skills
+
+The MCP server publishes Agent Skills through the MCP Skills extension
+(`io.modelcontextprotocol/skills`). The server instructions keep the core read and write rules,
+because some clients do not load skills (claude.ai connectors, `claude -p`, the Agent SDK). The
+skills hold the longer procedures, and an agent loads one only when it needs it. Claude Code
+shows them as `phial:<skill>`.
+
+| Skill | Use |
+| --- | --- |
+| `triage` | Work through the proposals in `review` with the user, one at a time, shared pools included. |
+| `route` | Choose the subject, kind, paths and loci of a new phial, and choose between remember, supersede, retract and confirm. |
+| `maintain` | Clean up one subject: duplicates, contradictions, stale, orphaned and overlong phials, each checked against the code or the live system. |
+
+How it works:
+
+- The skills are files under `internal/mcpserver/skills/<name>/SKILL.md`, embedded in the binary
+  with `go:embed`. The directory name must equal the frontmatter `name`, and a test checks it.
+- The server declares the `resources` capability and the extension. It serves `skills/list`
+  and `skills/get`, and each file through `resources/read` at `skill://<name>/<path>`.
+- Each entry carries the full frontmatter and a manifest of every file, with the `sha256:` digest
+  and the byte size of the bytes that `resources/read` serves. The client verifies them.
+- Results carry `ttlMs` (one hour) and `cacheScope: public`. A `skills/get` or `resources/read`
+  of an unknown URI returns `-32602`.
+- The extension is specified for protocol revision 2026-07-28, and Claude Code loads MCP skills
+  only at that revision. The methods also answer at 2025-11-25, without the cache hints.
+
+Security: skill content becomes model instructions. Phial text and subject descriptions in
+shared pools are written by other people, and phial text is data. So the skills are static. They
+never contain phial text, subject descriptions or any other store data. The content is the same
+for every identity, which is why the cache scope is `public`.
+
+```mermaid
+sequenceDiagram
+  participant C as Claude Code
+  participant S as phial MCP server
+  C->>S: server/discover (2026-07-28)
+  S-->>C: capabilities: resources, extensions["io.modelcontextprotocol/skills"]
+  C->>S: skills/list
+  S-->>C: triage, route, maintain (frontmatter + file manifests)
+  Note over C: model sees phial:triage, phial:route, phial:maintain
+  C->>S: resources/read skill://triage/SKILL.md (when the model needs it)
+  S-->>C: SKILL.md text
+  C->>C: check size, sha256 digest and frontmatter against the entry
+```
 
 ## 8. Write path: sessions
 
