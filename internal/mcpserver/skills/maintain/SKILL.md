@@ -61,7 +61,7 @@ the procedure to make one subject correct again.
    | Contradiction | `supersede` the wrong phial with the correct text, or `retract` it |
    | Stale or moved anchor, the fact is still true | `supersede` with the same text, the new `loci` and `repo` set to the git remote |
    | Stale anchor, the code was removed, the fact is false | `retract` with a reason |
-   | Stale anchor, the code was removed, the fact is still true | `remember` the fact again with no `loci`, then `retract` the old phial with the reason `Replaced by <new id>`. A `supersede` with no `loci` keeps the old anchors, so it does not remove a stale anchor. |
+   | Stale anchor, the code was removed, the fact is still true | `retract` the old phial with the reason `Anchor removed, remembered again without it`, then `remember` the same text with no `loci`. Do it in this order: a `remember` with the text of an active phial only confirms that phial. A `supersede` with no `loci` keeps the old anchors, so it does not remove a stale anchor. |
    | Orphaned anchor | Find out if the repo was renamed, moved or archived. Supersede with the new `repo` and `loci`, or retract. |
    | Overlong phial | `remember` each fact as its own phial, then `retract` the long one with the reason `Split into <ids>` |
    | Wrong subject | `remember` it in the correct subject, then `retract` the old one with the reason `Moved to <subject>` |
