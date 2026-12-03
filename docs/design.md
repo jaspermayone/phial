@@ -156,6 +156,7 @@ erDiagram
     text target_id FK
     text reason
     text state
+    text source
   }
   receipt {
     text phial_id FK
@@ -174,6 +175,8 @@ Notes:
   area names and aliases, and links the remote when the name matches.
 - Migration `001_init.sql` holds every table above except `session` and `proposal`, which come
   with milestones 4 and 5. The store also keeps `purge_log` (ID, reason, time; never the text).
+- Migration `004_proposal_source.sql` adds `proposals.source`: empty for extraction and dedupe,
+  `mcp` for an agent's change to a shared pool (7.3).
 - Backups: `phial backup <dir>` writes the SQLite files and an NDJSON export, one phial per line.
   The NDJSON format is versioned and is the import format too.
 
@@ -397,14 +400,32 @@ does not have.
   second identical call returns the same pending proposal. A supersede proposal keeps the text,
   kind, paths and why, but not loci or provenance.
 - `retract` and `supersede` in the caller's own store work as before.
+- These proposals have `source = mcp`. Apply records an MCP supersede with origin `authored`, not
+  `extracted`. Apply never reads a kept phial from the text of an MCP retract: only a dedupe
+  retract ("Repeats ph_x: ...") names one.
 - A proposal in a pool that the caller can only read gets an error, not a link.
 
 The link is `<public_url>/proposals/<proposal id>`. phial builds it from `public_url` in the
 config, never from the request's Host header. With no `public_url`, the link is the path only.
 
 The page `GET /proposals/{id}` shows the action, subject, pool, proposer, reason and diff. The
-apply and reject buttons come before the text, and long text is clipped, so a long proposal
-cannot move the buttons. `POST /proposals/{id}/{action}` resolves it.
+apply and reject buttons come before the text, so a long proposal cannot move them. Below them,
+the page shows everything that Apply writes in full: the text, the stored retract reason, and the
+kind and paths when they change. A long text scrolls in its box. `POST /proposals/{id}/{action}`
+resolves it.
+
+Limits that `store.Propose` applies:
+
+- A proposal text that Apply writes, and every reason, has at most 2,000 characters
+  (`MaxProposalText`). A dedupe retract quotes the phial it keeps, which can be longer, and Apply
+  does not write that quote. Extraction drops a candidate over the limit, with a log line.
+- One proposer has at most 20 pending `mcp` proposals in one store (`MaxPendingMCP`). Above that,
+  `retract` and `supersede` in a pool fail with an error that says so. Extraction and dedupe are
+  not counted.
+- The kind must be a known kind. A proposal that repeats a pending one with the same target,
+  action and text returns that one.
+- Apply of a supersede, or of a retract, and the proposal's new state commit in one transaction.
+  So an apply and a reject that run at the same time cannot disagree.
 
 How the link reaches the user:
 
