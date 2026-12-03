@@ -624,20 +624,20 @@ func (v *View) Propose(ctx context.Context, p store.Proposal) (*store.Proposal, 
 	return src.Store.Propose(ctx, p)
 }
 
-// Proposal returns one proposal with its target, from whichever source
-// holds it. Pool is set when a pool holds it.
-func (v *View) Proposal(ctx context.Context, id string) (*store.Proposal, error) {
+// Proposal returns one proposal with its target, and the source that holds
+// it. Pool is set when a pool holds it.
+func (v *View) Proposal(ctx context.Context, id string) (Source, *store.Proposal, error) {
 	for _, src := range v.Sources() {
 		p, err := src.Store.GetProposal(ctx, id)
 		if err == nil {
 			p.Pool = src.Pool
-			return p, nil
+			return src, p, nil
 		}
 		if !errors.Is(err, store.ErrNotFound) {
-			return nil, err
+			return src, nil, err
 		}
 	}
-	return nil, fmt.Errorf("proposal %s: %w", id, store.ErrNotFound)
+	return Source{}, nil, fmt.Errorf("proposal %s: %w", id, store.ErrNotFound)
 }
 
 // Resolve applies or rejects a proposal.

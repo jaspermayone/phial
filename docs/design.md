@@ -244,10 +244,10 @@ The server exposes MCP and HTTP. The MCP tools:
 | `outline` | The tree for a subject or path prefix, at depth 1 to 3. |
 | `read` | One subject rendered as markdown from its active phials. Same shape as lard's `memory_read`, so old prompts keep working. |
 | `remember` | Make a phial. Arguments: `text`, `subject`, `kind`, `paths`, optional `locus`, `session_id`, `checkpoint_id`. |
-| `supersede` | Replace a phial with new text. |
-| `retract` | Mark a phial as no longer true, with a reason. In a shared pool, it asks the person first (7.3). |
+| `supersede` | Replace a phial with new text. In a shared pool, it files a proposal and changes nothing (7.3). |
+| `retract` | Mark a phial as no longer true, with a reason. In a shared pool, it files a proposal and changes nothing (7.3). |
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
-| `review` | List, apply or reject pending proposals. Apply and reject ask the person first (7.3). |
+| `review` | List pending proposals, or give the link to one in the web UI. It never applies or rejects (7.3). |
 
 Each read records a receipt. `phial stats` (alias `phial vitality`) is a read-only report on use and
 health. It shows the most served phials, the active phials that agents never get (candidates to
@@ -384,69 +384,90 @@ Clean-up commands, all dry runs unless `--apply` is given:
 - Applying a retract retracts the phial and marks the proposal in one transaction. A proposal
   is only marked when it is still pending, so two reviews of one proposal cannot both win.
 
-### 7.3 Confirmation through elicitation
+### 7.3 Decisions in the web UI
 
-A proposal waits for a person. Before this gate, only the agent's instructions stopped an agent
-from applying or rejecting one alone. Now the MCP server asks the person directly with a form
-(MCP elicitation, form mode) for two calls:
+A proposal waits for a person, and a change to a shared pool affects other people. MCP never
+makes these changes. A person makes them in phial's web UI, in a browser session that the agent
+does not have.
 
-- `review` with `id` and `action` `apply` or `reject`.
-- `retract` of an active phial in a shared pool. Every member of the pool loses that phial from
-  recall, and phial has no undo for a retract. A retract in the user's own store has no form,
-  because the instructions tell the agent to retract facts that stopped being true.
+- `review` with an `id` returns a link to the proposal's page. It never applies or rejects. The
+  optional `action` is only the agent's suggestion.
+- `retract` and `supersede` of a phial in a shared pool do not change the phial. They file a
+  `retract` or `supersede` proposal with `proposed_by` set to the caller, and return the link. A
+  second identical call returns the same pending proposal. A supersede proposal keeps the text,
+  kind, paths and why, but not loci or provenance.
+- `retract` and `supersede` in the caller's own store work as before.
+- A proposal in a pool that the caller can only read gets an error, not a link.
 
-The form shows the action that the agent asked for, the proposal or phial, its subject, its pool,
-the diff or text, who proposed or wrote it, and why. Its schema is flat:
+The link is `<public_url>/proposals/<proposal id>`. phial builds it from `public_url` in the
+config, never from the request's Host header. With no `public_url`, the link is the path only.
 
-| Field | Type | Values |
-|---|---|---|
-| `decision` (required) | string enum | `review`: `apply`, `reject`, `skip`. `retract`: `retract`, `keep`. |
-| `note` | string | Optional. The tool result gives it back to the agent. phial does not store it. |
+The page `GET /proposals/{id}` shows the action, subject, pool, proposer, reason and diff. The
+apply and reject buttons come before the text, and long text is clipped, so a long proposal
+cannot move the buttons. `POST /proposals/{id}/{action}` resolves it.
 
-phial does what the person chose, not what the agent asked for. `skip`, `keep`, decline and
-cancel change nothing, and the tool result says so. The form has no default choice.
+How the link reaches the user:
 
-The handlers use the multi round-trip pattern (SEP-2322). The first call returns an
-input-required result with the form and a request state (`review <id>` or `retract <id>`). The
-client calls the tool again with the answer. An answer with a different request state, or with a
-decision that is not in the enum, changes nothing.
+- When the client declares URL-mode elicitation (`elicitation.url`) and `public_url` is set, the
+  tool returns a multi round-trip input request (SEP-2322) in URL mode. The client shows the link
+  and calls the tool again. On 2025-11-25 over a stateful session, the SDK's server middleware
+  sends `elicitation/create` itself. `canElicitURL` in `internal/mcpserver/decide.go` is the one
+  place that decides.
+- Otherwise the link is in the tool result as text, with a sentence that the user must decide
+  there. A stateless HTTP handler cannot send a request to a 2025-11-25 client and does not know
+  its capabilities, so such a client always gets the text. Nothing needs a stateful session.
+- The retry, and any input response, only reports the proposal's state. It is never consent.
+  phial does not send `notifications/elicitation/complete`: the web UI and the MCP request do not
+  share a session. The agent calls `review` with the id to see the result.
 
 ```mermaid
 sequenceDiagram
   participant A as Agent
   participant C as MCP client
+  participant S as phial MCP
   participant U as Person
-  participant S as phial
-  A->>C: review(id, action=apply)
-  C->>S: tools/call review
-  S-->>C: input required: form, requestState "review pr_x"
-  C->>U: form: proposal, diff, decision
-  U-->>C: accept {decision: reject}, decline or cancel
-  C->>S: tools/call review + inputResponses + requestState
-  alt accept with apply or reject
-    S->>S: Resolve(id, the person's choice)
-    S-->>C: "The user chose reject, not apply. Rejected pr_x."
-  else skip, decline or cancel
-    S-->>C: "Nothing changed: pr_x is still pending."
+  participant W as phial web UI
+  A->>C: retract(id in a pool, reason)
+  C->>S: tools/call retract
+  S->>S: Propose(retract), phial stays active
+  alt client declares elicitation.url
+    S-->>C: input required: url <public_url>/proposals/pr_x
+    C->>U: open the link?
+    C->>S: tools/call retract + inputResponses
+    S-->>C: "changed nothing, pr_x is still pending"
+  else no URL mode
+    S-->>C: text with the link
   end
   C-->>A: tool result
+  U->>W: GET /proposals/pr_x (session cookie)
+  U->>W: POST /proposals/pr_x/apply (cookie + CSRF token + Origin)
+  W->>W: Resolve(pr_x)
+  A->>S: review(id pr_x)
+  S-->>A: "pr_x is applied by jsp"
 ```
 
-On protocol 2026-07-28 the client does the round trip. On 2025-11-25 the SDK's server middleware
-sends `elicitation/create` itself and calls the handler again, so one handler serves both.
+Threat model. The agent and its MCP client hold the MCP credential: the bearer token in mode
+`token`, or an OAuth access token in mode `oauth`. With this design, a client with that credential
+can no longer resolve a proposal, or retract or supersede a phial in a shared pool, through MCP.
+It can only file proposals. The checks that hold this:
 
-`canElicitForm` in `internal/mcpserver/confirm.go` is the one place that decides. When the client
-declares no form elicitation (no `elicitation` capability, or `url` mode only), the calls keep
-the old behaviour and do what the agent asked. A stateless HTTP handler cannot send a request to a
-2025-11-25 client and does not know its capabilities, so such a client also gets the old behaviour.
+- The web routes take only the `phial_session` cookie. They never read an `Authorization`
+  header, so a bearer token gets 401 on a POST and a redirect to `/login` on a GET.
+- Every POST needs the session's CSRF token. An `Origin` header, when the browser sends one, must
+  equal the origin of `public_url`, or the Host when `public_url` is empty. The cookie is
+  `HttpOnly` and `SameSite=Lax`.
+- Forged `inputResponses` or `requestState` in a first call change nothing. They only make the
+  tool report the state of a proposal that the caller can already read.
 
-Limits:
+What this does not cover:
 
-- The gate is stronger than instructions, but it does not prove that a person answered. A client
-  can answer forms without a person, for example with a Claude Code `Elicitation` hook.
-- The client builds the retry. A client that sends a forged answer with the correct request state
-  passes the gate. The request state binds an answer to its call. It is not a signature.
-- The CLI commands and the web UI are not gated. A person runs them.
+- With `ui_login = token`, `/login` takes the server token. In mode `token` that is also the MCP
+  bearer token, so a client that holds it can sign in to the web UI and resolve proposals. Only
+  `ui_login = oauth` keeps the decision out of the agent's reach. In mode `none` there is no
+  boundary.
+- `/api/retract` and `/api/supersede` take the bearer token and change pool phials directly.
+  Nothing in this repo calls them.
+- The CLI acts on the stores directly. A person runs it.
 
 ## 8. Write path: sessions
 

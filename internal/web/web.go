@@ -68,6 +68,15 @@ func New(o Options) (*UI, error) {
 		"q":     url.QueryEscape,
 		"kinds": func() []string { return store.Kinds },
 		"diff":  render.DiffOps,
+		// clip shortens text that extraction or an agent wrote, so a long
+		// text cannot push the page's controls out of view.
+		"clip": func(s string, n int) string {
+			r := []rune(s)
+			if len(r) <= n {
+				return s
+			}
+			return string(r[:n]) + fmt.Sprintf("... (%d more characters)", len(r)-n)
+		},
 		"short": func(path string) string {
 			if _, rest, ok := strings.Cut(path, "/"); ok {
 				return rest
@@ -119,6 +128,10 @@ func New(o Options) (*UI, error) {
 	u.mux.HandleFunc("GET /low", u.session(u.low))
 	u.mux.HandleFunc("GET /activity", u.session(u.activity))
 	u.mux.HandleFunc("GET /proposals", u.session(u.proposals))
+	u.mux.HandleFunc("GET /proposals/{id}", u.session(u.proposal))
+	// Only a browser session with a CSRF token reaches resolve: the session
+	// wrapper reads the cookie, never an Authorization header. MCP sends the
+	// user here to decide.
 	u.mux.HandleFunc("POST /proposals/{id}/{action}", u.session(u.resolve))
 	u.mux.HandleFunc("GET /remember", u.session(u.rememberPage))
 	u.mux.HandleFunc("POST /remember", u.session(u.remember))
@@ -479,6 +492,19 @@ func (u *UI) proposals(w http.ResponseWriter, r *http.Request, s *auth.Session, 
 		state = "pending"
 	}
 	u.show(w, r, s, v, "proposals", page{Title: "Proposals", Nav: "proposals", Data: map[string]any{"Proposals": ps, "State": state}})
+}
+
+// proposal shows one proposal with apply and reject buttons. MCP links here.
+func (u *UI) proposal(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {
+	src, p, err := v.Proposal(r.Context(), r.PathValue("id"))
+	if err != nil {
+		u.fail(w, r, s, v, err)
+		return
+	}
+	short := p.Target != nil && len(p.Target.Text)+len(p.Text) <= 4000
+	u.show(w, r, s, v, "proposal", page{Title: "Proposal " + p.ID, Nav: "proposals", Data: map[string]any{
+		"P": p, "Write": src.Write, "Short": short,
+	}})
 }
 
 func (u *UI) resolve(w http.ResponseWriter, r *http.Request, s *auth.Session, v *tenant.View) {

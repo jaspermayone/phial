@@ -38,22 +38,22 @@ Write:
 - Skip anything true only for the current task, and anything the repo already shows. Never store a secret value.`
 
 // New builds an MCP server over one view.
-func New(v *tenant.View) *mcp.Server {
+func New(v *tenant.View, o Options) *mcp.Server {
 	s := mcp.NewServer(
 		&mcp.Implementation{Name: "phial", Version: Version},
 		&mcp.ServerOptions{Instructions: Instructions},
 	)
-	h := &handlers{v: v}
+	h := &handlers{v: v, o: o}
 	mcp.AddTool(s, &mcp.Tool{Name: "get_context", Description: "Session-start bundle: the profile, the top phials of this project's area, and the index of every subject. Call it first, with gitRemote and path."}, logged("get_context", h.getContext))
 	mcp.AddTool(s, &mcp.Tool{Name: "recall", Description: "Search phials. Returns ranked phials with IDs and labels. Use a few specific words; add filters to narrow."}, logged("recall", h.recall))
 	mcp.AddTool(s, &mcp.Tool{Name: "outline", Description: "The path tree of a subject: depth 1 lists top-level paths, 2 adds full paths, 3 adds the top phials of each path."}, logged("outline", h.outline))
 	mcp.AddTool(s, &mcp.Tool{Name: "read", Description: "One subject's active phials as markdown, grouped by path. Accepts the same paths as lard's memory_read."}, logged("read", h.read))
 	mcp.AddTool(s, &mcp.Tool{Name: "remember", Description: "Store one durable statement as a new phial. If an active phial in the subject has the same text, it is confirmed instead."}, logged("remember", h.remember))
-	mcp.AddTool(s, &mcp.Tool{Name: "supersede", Description: "Replace an active phial with new text. The old phial is kept as history."}, logged("supersede", h.supersede))
-	mcp.AddTool(s, &mcp.Tool{Name: "retract", Description: "Mark an active phial as no longer true, with a reason. It is kept as history."}, logged("retract", h.retract))
+	mcp.AddTool(s, &mcp.Tool{Name: "supersede", Description: "Replace an active phial with new text. The old phial is kept as history. For a phial in a shared pool, it changes nothing: it files a supersede proposal and returns a link where the user applies or rejects it."}, logged("supersede", h.supersede))
+	mcp.AddTool(s, &mcp.Tool{Name: "retract", Description: "Mark an active phial as no longer true, with a reason. It is kept as history. For a phial in a shared pool, it changes nothing: it files a retract proposal and returns a link where the user applies or rejects it."}, logged("retract", h.retract))
 	mcp.AddTool(s, &mcp.Tool{Name: "confirm", Description: "Record that you checked an active phial and it is still true. This resets its age for ranking."}, logged("confirm", h.confirm))
 	mcp.AddTool(s, &mcp.Tool{Name: "changes", Description: "Who changed what and when: the ledger for a phial, a subject, or everything, newest first, with word diffs."}, logged("changes", h.changes))
-	mcp.AddTool(s, &mcp.Tool{Name: "review", Description: "Proposed changes from extraction that wait for a person. List them, or apply or reject one by id."}, logged("review", h.review))
+	mcp.AddTool(s, &mcp.Tool{Name: "review", Description: "Proposed changes that wait for a person. With no id, list them. With an id, return a link to the proposal in phial's web UI, where only the user can apply or reject it. This tool never applies or rejects a proposal."}, logged("review", h.review))
 	return s
 }
 
@@ -64,7 +64,7 @@ func New(v *tenant.View) *mcp.Server {
 // The SDK's DNS-rebinding guard stays on only when there is no auth: it is
 // then the one thing that stops a rebinding web page from reaching a
 // loopback server.
-func HTTPHandler(resolve func(*http.Request) (*tenant.View, error), authed bool) http.Handler {
+func HTTPHandler(resolve func(*http.Request) (*tenant.View, error), authed bool, o Options) http.Handler {
 	var mu sync.Mutex
 	servers := map[string]*mcp.Server{}
 	inner := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
@@ -77,7 +77,7 @@ func HTTPHandler(resolve func(*http.Request) (*tenant.View, error), authed bool)
 		if s, ok := servers[v.Identity]; ok {
 			return s
 		}
-		s := New(v)
+		s := New(v, o)
 		servers[v.Identity] = s
 		go keepAlive(context.Background(), s, keepAliveEvery)
 		return s
@@ -95,7 +95,10 @@ func HTTPHandler(resolve func(*http.Request) (*tenant.View, error), authed bool)
 	})
 }
 
-type handlers struct{ v *tenant.View }
+type handlers struct {
+	v *tenant.View
+	o Options
+}
 
 func (h *handlers) now() time.Time { return h.v.Own.Now() }
 
@@ -327,7 +330,14 @@ type supersedeArgs struct {
 	provenanceArgs
 }
 
-func (h *handlers) supersede(ctx context.Context, _ *mcp.CallToolRequest, a supersedeArgs) (*mcp.CallToolResult, any, error) {
+// supersede replaces a phial in the caller's own store. In a shared pool it
+// files a supersede proposal for a person to decide (see poolChange). The
+// proposal keeps the text, kind, paths and why. Loci and provenance are not
+// part of a proposal.
+func (h *handlers) supersede(ctx context.Context, req *mcp.CallToolRequest, a supersedeArgs) (*mcp.CallToolResult, any, error) {
+	if res, ok := h.poolChange(ctx, req, a.ID, store.Proposal{Action: "supersede", Text: a.Text, Kind: a.Kind, Paths: a.Paths, Reason: a.Why, SessionID: a.SessionID}); ok {
+		return res, nil, nil
+	}
 	in := store.SupersedeInput{ID: a.ID, Text: a.Text, Kind: a.Kind, Provenance: a.store(), Note: a.Why}
 	if len(a.Paths) > 0 {
 		in.Paths = a.Paths
@@ -347,36 +357,19 @@ type retractArgs struct {
 	Reason string `json:"reason" jsonschema:"why it is no longer true"`
 }
 
-// retract asks the user first when the phial lives in a shared pool and the
-// client can show a form. A pool retract hides the phial from every member,
-// and phial has no undo for it. A retract in the user's own store needs no
-// form: the instructions tell the agent to retract facts that stopped being
-// true.
+// retract retracts a phial in the caller's own store. In a shared pool it
+// files a retract proposal for a person to decide (see poolChange).
 func (h *handlers) retract(ctx context.Context, req *mcp.CallToolRequest, a retractArgs) (*mcp.CallToolResult, any, error) {
-	note := ""
-	if canElicitForm(req) {
-		src, p, err := h.v.Where(ctx, a.ID)
-		// Ask only when the retract can succeed. Otherwise v.Retract below
-		// returns the error, with no form.
-		if err == nil && src.Pool != "" && src.Write && p.Status == store.StatusActive && strings.TrimSpace(a.Reason) != "" {
-			state := retractState(a.ID)
-			ans, answered, err := readAnswer(req, state, retractChoices)
-			if err != nil {
-				return fail(fmt.Errorf("%w; nothing changed", err))
-			}
-			if !answered {
-				return askConfirm(retractMessage(p, a.Reason), state, retractChoices, "retract or keep"), nil, nil
-			}
-			if ans.action != "accept" || ans.decision != "retract" {
-				return noChange(ans, a.ID+" is still active"), nil, nil
-			}
-			note = ans.note
-		}
+	if strings.TrimSpace(a.Reason) == "" {
+		return fail(fmt.Errorf("%w: a reason is required", store.ErrInvalid))
+	}
+	if res, ok := h.poolChange(ctx, req, a.ID, store.Proposal{Action: "retract", Text: a.Reason, Reason: a.Reason}); ok {
+		return res, nil, nil
 	}
 	if _, err := h.v.Retract(ctx, a.ID, a.Reason); err != nil {
 		return fail(err)
 	}
-	return text(withNote("Retracted "+a.ID+".", note)), nil, nil
+	return text("Retracted " + a.ID + "."), nil, nil
 }
 
 type confirmArgs struct {
@@ -411,13 +404,12 @@ func (h *handlers) changes(ctx context.Context, _ *mcp.CallToolRequest, a change
 }
 
 type reviewArgs struct {
-	ID     string `json:"id,omitempty" jsonschema:"a proposal (pr_...) to apply or reject; empty lists the pending ones"`
-	Action string `json:"action,omitempty" jsonschema:"apply or reject"`
+	ID     string `json:"id,omitempty" jsonschema:"a proposal (pr_...) to send the user to; empty lists the pending ones"`
+	Action string `json:"action,omitempty" jsonschema:"optional: the action you suggest, apply or reject; the user decides in the web UI"`
 }
 
-// review lists proposals, or applies or rejects one. To apply or reject, it
-// asks the user with a form when the client can show one, and it does what
-// the user chose.
+// review lists proposals, or sends the user to decide on one. It never
+// applies or rejects a proposal: only a person in the web UI does that.
 func (h *handlers) review(ctx context.Context, req *mcp.CallToolRequest, a reviewArgs) (*mcp.CallToolResult, any, error) {
 	if a.ID == "" {
 		ps, err := h.v.Proposals(ctx, "", 50)
@@ -428,54 +420,31 @@ func (h *handlers) review(ctx context.Context, req *mcp.CallToolRequest, a revie
 			return text("No proposals wait for review."), nil, nil
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "%d proposal(s). Call review with id and action apply or reject.\n\n", len(ps))
+		fmt.Fprintf(&b, "%d proposal(s). The user applies or rejects each one in phial's web UI, at the link under it. Call review with an id to send the user there.\n\n", len(ps))
 		for _, p := range ps {
 			proposalLines(&b, p)
+			fmt.Fprintf(&b, "    decide: %s\n", h.decideURL(p.ID))
 		}
 		return text(b.String()), nil, nil
 	}
-	if a.Action != "apply" && a.Action != "reject" {
-		return fail(errors.New("action must be apply or reject"))
+	if a.Action != "" && a.Action != "apply" && a.Action != "reject" {
+		return fail(errors.New("action must be apply, reject or empty"))
 	}
-	action, note := a.Action, ""
-	if canElicitForm(req) {
-		// The agent's action is only shown in the form. The user's choice
-		// decides.
-		state := reviewState(a.ID)
-		ans, answered, err := readAnswer(req, state, reviewChoices)
-		if err != nil {
-			return fail(fmt.Errorf("%w; nothing changed", err))
-		}
-		if !answered {
-			p, err := h.v.Proposal(ctx, a.ID)
-			if err != nil {
-				return fail(err)
-			}
-			if p.State != "pending" {
-				return fail(fmt.Errorf("proposal %s is %s; nothing changed", a.ID, p.State))
-			}
-			return askConfirm(reviewMessage(p, a.Action), state, reviewChoices, "apply, reject or skip"), nil, nil
-		}
-		if ans.action != "accept" || ans.decision == "skip" {
-			return noChange(ans, a.ID+" is still pending"), nil, nil
-		}
-		action, note = ans.decision, ans.note
-	}
-	prefix := ""
-	if action != a.Action {
-		prefix = fmt.Sprintf("The user chose %s, not %s. ", action, a.Action)
-	}
-	if action == "apply" {
-		p, err := h.v.Resolve(ctx, a.ID, true)
-		if err != nil {
-			return fail(err)
-		}
-		return text(withNote(prefix+"Applied "+a.ID+":\n"+render.Line(p, nil, h.now(), render.Options{}), note)), nil, nil
-	}
-	if _, err := h.v.Resolve(ctx, a.ID, false); err != nil {
+	src, p, err := h.v.Proposal(ctx, a.ID)
+	if err != nil {
 		return fail(err)
 	}
-	return text(withNote(prefix+"Rejected "+a.ID+".", note)), nil, nil
+	if !src.Write {
+		return fail(fmt.Errorf("proposal %s is in the pool %q, which you can only read: %w", a.ID, src.Pool, tenant.ErrReadOnly))
+	}
+	if p.State != "pending" {
+		return text(fmt.Sprintf("Proposal %s is %s by %s. Nothing to decide.", a.ID, p.State, p.ResolvedBy)), nil, nil
+	}
+	intro := fmt.Sprintf("phial did not change proposal %s.", a.ID)
+	if a.Action != "" {
+		intro = fmt.Sprintf("You suggested %s. phial did not %s proposal %s: the user decides.", a.Action, a.Action, a.ID)
+	}
+	return h.sendToDecide(ctx, req, p, intro), nil, nil
 }
 
 // keepAliveEvery is how often each live session gets a ping. A session's

@@ -1,0 +1,39 @@
+{{define "content"}}
+{{$d := .Data}}{{$p := $d.P}}{{$csrf := .CSRF}}
+<p class="crumbs"><a href="/proposals">Proposals</a> / <code>{{$p.ID}}</code></p>
+<div class="title-row">
+  <div>
+    <h1>{{if eq $p.Action "retract"}}Retract a phial{{else}}Rewrite a phial{{end}}</h1>
+    <p class="lede">
+      <span class="action">{{$p.Action}}</span> in <a href="/s/{{$p.Subject}}">{{$p.Subject}}</a>
+      {{if $p.Pool}} · <span class="pool">shared: {{$p.Pool}}</span>{{end}}
+      · proposed by <span class="actor">{{$p.ProposedBy}}</span>
+      · <span title="{{when $p.CreatedAt}}">{{age $p.CreatedAt}}</span>
+    </p>
+    {{if $p.Reason}}<p class="muted note">Why: {{clip $p.Reason 500}}</p>{{end}}
+  </div>
+</div>
+{{/* The decision comes before the text, so long text cannot move it. */}}
+{{if ne $p.State "pending"}}
+<p class="muted note">This proposal is {{$p.State}}{{if $p.ResolvedBy}} by {{$p.ResolvedBy}}{{end}}{{if not $p.ResolvedAt.IsZero}} {{age $p.ResolvedAt}}{{end}}.</p>
+{{else if not $d.Write}}
+<p class="muted">You can read this shared pool but not write it, so you cannot decide this proposal.</p>
+{{else}}
+<div class="row-actions">
+  <form method="post" action="/proposals/{{$p.ID}}/apply"><input type="hidden" name="csrf" value="{{$csrf}}"><button type="submit" class="button primary">Apply: {{$p.Action}}</button></form>
+  <form method="post" action="/proposals/{{$p.ID}}/reject"><input type="hidden" name="csrf" value="{{$csrf}}"><button type="submit" class="button">Reject</button></form>
+</div>
+{{end}}
+<section class="panel">
+  {{if not $p.Target}}<p class="change"><ins>{{clip $p.Text 2000}}</ins></p>
+  {{else if eq $p.Action "retract"}}
+  <p class="change"><del>{{clip $p.Target.Text 2000}}</del></p>
+  <p class="muted note">Because: {{clip $p.Text 2000}}</p>
+  {{else if $d.Short}}<p class="change">{{template "wdiff" (diff $p.Target.Text $p.Text)}}</p>
+  {{else}}
+  <p class="muted note">Now:</p><p class="change"><del>{{clip $p.Target.Text 2000}}</del></p>
+  <p class="muted note">New text:</p><p class="change"><ins>{{clip $p.Text 2000}}</ins></p>
+  {{end}}
+  {{if $p.Target}}<p class="muted note">Target: <a class="mono" href="/p/{{$p.Target.ID}}">{{$p.Target.ID}}</a></p>{{end}}
+</section>
+{{end}}

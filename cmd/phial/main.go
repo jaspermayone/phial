@@ -215,7 +215,7 @@ func serve(ctx context.Context) error {
 			"callback", strings.TrimRight(cfg.PublicURL, "/")+oauthproxy.PathCallback,
 			"first_party", firstParty)
 	}
-	h, err := httpapi.New(httpapi.Options{Manager: m, Auth: a, OAuth: oa, Mode: cfg.Auth.Mode, Primary: cfg.PrimaryUser, UILogin: cfg.Auth.UILogin, Proxy: proxy})
+	h, err := httpapi.New(httpapi.Options{Manager: m, Auth: a, OAuth: oa, Mode: cfg.Auth.Mode, Primary: cfg.PrimaryUser, UILogin: cfg.Auth.UILogin, Proxy: proxy, PublicURL: cfg.PublicURL})
 	if err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@
   {{range $d.Proposals}}
   <li>
     <div class="ledger-head">
+      <a class="mono" href="/proposals/{{.ID}}">{{.ID}}</a>
       <span class="actor">{{.ProposedBy}}</span> <span class="action">{{.Action}}</span>
       <a href="/s/{{.Subject}}">{{.Subject}}</a>
       {{if .Pool}}<span class="pool">shared: {{.Pool}}</span>{{end}}

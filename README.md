@@ -157,6 +157,10 @@ Server: `get_context`, `recall`, `outline`, `read`, `remember`, `supersede`, `re
 `confirm`, `changes`, `review`. Client: `brief`, `verify`. There is no delete tool: phials are
 kept forever, and old or stale ones rank lower.
 
+MCP never applies or rejects a proposal, and it never retracts or supersedes a phial in a shared
+pool. It files a proposal and gives a link to `<public_url>/proposals/<id>`, where the user
+decides in the web UI. See section 7.3 of `docs/design.md`.
+
 ## Configuration
 
 The server reads `$PHIAL_CONFIG`, or `~/.config/phial/config.toml`. Environment variables win.

@@ -28,7 +28,7 @@ func connect(t *testing.T) (*mcp.ClientSession, *tenant.View) {
 	}
 	ctx := context.Background()
 	ct, stt := mcp.NewInMemoryTransports()
-	if _, err := New(v).Connect(ctx, stt, nil); err != nil {
+	if _, err := New(v, testOptions).Connect(ctx, stt, nil); err != nil {
 		t.Fatal(err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
@@ -144,8 +144,12 @@ func TestPoolsAndReview(t *testing.T) {
 		t.Fatalf("review list: %s", out)
 	}
 	out, isErr := call(t, cs, "review", map[string]any{"id": prID, "action": "apply"})
-	if isErr || !strings.Contains(out, "Applied") {
+	if isErr || !strings.Contains(out, testURL+"/proposals/"+prID) {
 		t.Fatalf("apply: %s", out)
+	}
+	// MCP never applies. The user does it in the web UI.
+	if _, err := v.Resolve(ctx, prID, true); err != nil {
+		t.Fatal(err)
 	}
 	out, _ = call(t, cs, "get_context", map[string]any{"project": "areas/crane"})
 	if !strings.Contains(out, "shared pool") || !strings.Contains(out, "tests/js") {

@@ -30,6 +30,9 @@ type Options struct {
 	// phial is its own authorization server for MCP clients and serves the
 	// registration, authorization and token endpoints itself.
 	Proxy *oauthproxy.Proxy
+	// PublicURL is the external URL (config public_url). MCP builds the
+	// links to the web UI's decision pages from it.
+	PublicURL string
 }
 
 // New builds the root handler.
@@ -90,7 +93,7 @@ func New(o Options) (http.Handler, error) {
 			mux.HandleFunc("GET "+auth.PathAuthServer, o.OAuth.AuthServerMetadata)
 		}
 	}
-	mux.Handle("/mcp", guard(mcpserver.HTTPHandler(resolve, o.Mode != "none")))
+	mux.Handle("/mcp", guard(mcpserver.HTTPHandler(resolve, o.Mode != "none", mcpserver.Options{PublicURL: o.PublicURL})))
 	mux.Handle("/api/", guard(api(resolve)))
 	mux.Handle("/", ui)
 	if o.Mode != "none" {
