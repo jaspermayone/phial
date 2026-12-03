@@ -279,3 +279,4 @@ h1 .pool { font-family: var(--font); font-size: 12px; }
 .row-actions { display: flex; gap: 8px; margin-top: 8px; }
 .row-actions form { margin: 0; }
 .filters.three { grid-template-columns: 1fr 1fr auto; }
+.scrollbox { max-height: 20rem; overflow: auto; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: var(--radius-card); padding: 8px 12px; margin: 4px 0 8px; }

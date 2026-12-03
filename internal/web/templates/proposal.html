@@ -25,14 +25,23 @@
 </div>
 {{end}}
 <section class="panel">
-  {{if not $p.Target}}<p class="change"><ins>{{clip $p.Text 2000}}</ins></p>
+  <header class="panel-head"><h2>What Apply writes</h2></header>
+  {{/* Full text, never clipped: Apply writes all of it. A box scrolls when it is long. */}}
+  {{if not $p.Target}}<p class="muted">The target phial is missing.</p>
   {{else if eq $p.Action "retract"}}
-  <p class="change"><del>{{clip $p.Target.Text 2000}}</del></p>
-  <p class="muted note">Because: {{clip $p.Text 2000}}</p>
-  {{else if $d.Short}}<p class="change">{{template "wdiff" (diff $p.Target.Text $p.Text)}}</p>
+  <p class="muted note">Apply retracts this phial:</p>
+  <div class="scrollbox"><p class="change"><del>{{$p.Target.Text}}</del></p></div>
+  <p class="muted note">Reason that Apply stores:</p>
+  <div class="scrollbox"><p>{{$p.Reason}}</p></div>
+  {{if ne $p.Text $p.Reason}}<p class="muted note">Proposal text:</p><div class="scrollbox"><p>{{$p.Text}}</p></div>{{end}}
   {{else}}
-  <p class="muted note">Now:</p><p class="change"><del>{{clip $p.Target.Text 2000}}</del></p>
-  <p class="muted note">New text:</p><p class="change"><ins>{{clip $p.Text 2000}}</ins></p>
+  {{if $d.Short}}<div class="scrollbox"><p class="change">{{template "wdiff" (diff $p.Target.Text $p.Text)}}</p></div>
+  {{else}}
+  <p class="muted note">Now:</p><div class="scrollbox"><p class="change"><del>{{$p.Target.Text}}</del></p></div>
+  <p class="muted note">New text:</p><div class="scrollbox"><p class="change"><ins>{{$p.Text}}</ins></p></div>
+  {{end}}
+  {{if $d.KindChanged}}<p class="note">Kind: <del>{{$p.Target.Kind}}</del> <ins>{{$p.Kind}}</ins></p>{{end}}
+  {{if $d.PathsChanged}}<p class="note">Paths: <del>{{if $p.Target.Paths}}{{join $p.Target.Paths ", "}}{{else}}(none){{end}}</del> <ins>{{if $p.Paths}}{{join $p.Paths ", "}}{{else}}(none){{end}}</ins></p>{{end}}
   {{end}}
   {{if $p.Target}}<p class="muted note">Target: <a class="mono" href="/p/{{$p.Target.ID}}">{{$p.Target.ID}}</a></p>{{end}}
 </section>

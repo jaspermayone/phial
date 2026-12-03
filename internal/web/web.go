@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -502,8 +503,13 @@ func (u *UI) proposal(w http.ResponseWriter, r *http.Request, s *auth.Session, v
 		return
 	}
 	short := p.Target != nil && len(p.Target.Text)+len(p.Text) <= 4000
+	kindChanged, pathsChanged := false, false
+	if p.Target != nil && p.Action == "supersede" {
+		kindChanged = p.Kind != p.Target.Kind
+		pathsChanged = !slices.Equal(p.Paths, p.Target.Paths)
+	}
 	u.show(w, r, s, v, "proposal", page{Title: "Proposal " + p.ID, Nav: "proposals", Data: map[string]any{
-		"P": p, "Write": src.Write, "Short": short,
+		"P": p, "Write": src.Write, "Short": short, "KindChanged": kindChanged, "PathsChanged": pathsChanged,
 	}})
 }
 

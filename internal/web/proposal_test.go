@@ -19,16 +19,23 @@ const testToken = "0123456789abcdef0123456789abcdef"
 type fixture struct {
 	ui     *UI
 	a      *auth.Auth
+	m      *tenant.Manager
 	v      *tenant.View
 	cookie *http.Cookie
 	csrf   string
 	prID   string
 }
 
+// newFixture makes a store with one pending proposal. An empty
+// proposalText uses a short default.
 func newFixture(t *testing.T, proposalText string) *fixture {
 	t.Helper()
+	if proposalText == "" {
+		proposalText = "The JS engine lives in crates/crane-js, with tests in tests/js"
+	}
 	m, err := tenant.New(t.TempDir(), rank.Default(), []tenant.Pool{
 		{Name: "crane", Members: []string{"jsp"}, Subjects: []string{"areas/crane"}},
+		{Name: "ro", Members: []string{"ana"}, Readers: []string{"jsp"}, Subjects: []string{"areas/ro"}},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +65,7 @@ func newFixture(t *testing.T, proposalText string) *fixture {
 	cookie := rec.Result().Cookies()[0]
 	r := httptest.NewRequest("GET", "/", nil)
 	r.AddCookie(cookie)
-	return &fixture{ui: ui, a: a, v: v, cookie: cookie, csrf: a.SessionFrom(r).CSRF, prID: pr.ID}
+	return &fixture{ui: ui, a: a, m: m, v: v, cookie: cookie, csrf: a.SessionFrom(r).CSRF, prID: pr.ID}
 }
 
 func (f *fixture) state(t *testing.T) string {
@@ -143,18 +150,91 @@ func TestProposalPage(t *testing.T) {
 	}
 }
 
-func TestProposalPageClipsLongText(t *testing.T) {
-	long := "The JS engine lives in crates/crane-js. " + strings.Repeat("filler ", 2000) + "TAIL"
+// TestProposalPageShowsAllOfALongText checks that a long text is not
+// hidden, since Apply writes all of it, and that it cannot push the buttons
+// down.
+func TestProposalPageShowsAllOfALongText(t *testing.T) {
+	long := "The JS engine lives in crates/crane-js. " + strings.Repeat("filler ", 270) + "TAIL"
 	f := newFixture(t, long)
 	r := httptest.NewRequest("GET", "/proposals/"+f.prID, nil)
 	r.AddCookie(f.cookie)
 	w := httptest.NewRecorder()
 	f.ui.ServeHTTP(w, r)
 	body := w.Body.String()
-	if strings.Contains(body, "TAIL") || !strings.Contains(body, "more characters") {
-		t.Fatal("long proposal text is not clipped")
+	if !strings.Contains(body, "filler TAIL") || !strings.Contains(body, `class="scrollbox"`) {
+		t.Fatal("the page does not show all of the long text in a box")
 	}
 	if strings.Index(body, "/apply") > strings.Index(body, "filler") {
 		t.Fatal("the apply button comes after the long text")
 	}
+}
+
+func TestProposalPageShowsKindAndPathChanges(t *testing.T) {
+	f := newFixture(t, "")
+	ctx := context.Background()
+	_, pr, err := f.v.Proposal(ctx, f.prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	np, err := f.v.Propose(ctx, store.Proposal{TargetID: pr.TargetID, Text: "The JS engine moved", Kind: "decision", Paths: []string{"build.js"}, ProposedBy: "jsp", Source: store.SourceMCP})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/proposals/"+np.ID, nil)
+	r.AddCookie(f.cookie)
+	w := httptest.NewRecorder()
+	f.ui.ServeHTTP(w, r)
+	body := w.Body.String()
+	for _, want := range []string{"Kind: <del>fact</del> <ins>decision</ins>", "Paths: <del>(none)</del> <ins>build.js</ins>"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page missing %q", want)
+		}
+	}
+}
+
+func TestResolveRefusesReadOnlyAndResolved(t *testing.T) {
+	f := newFixture(t, "")
+	ok := func(r *http.Request) { r.AddCookie(f.cookie) }
+	form := url.Values{"csrf": {f.csrf}}
+
+	if w := f.post("/proposals/"+f.prID+"/apply", form, ok); w.Code != http.StatusSeeOther {
+		t.Fatalf("first apply: status %d", w.Code)
+	}
+	if w := f.post("/proposals/"+f.prID+"/apply", form, ok); w.Code != http.StatusBadRequest {
+		t.Errorf("second apply: status %d", w.Code)
+	}
+	if w := f.post("/proposals/"+f.prID+"/reject", form, ok); w.Code != http.StatusBadRequest {
+		t.Errorf("reject after apply: status %d", w.Code)
+	}
+	if got := f.state(t); got != "applied" {
+		t.Errorf("state = %s", got)
+	}
+
+	// jsp only reads the pool "ro".
+	ctx := context.Background()
+	ro, err := f.m.PoolStore("ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := ro.Remember(ctx, store.RememberInput{Subject: "areas/ro", Text: "Read-only fact", Actor: "ana"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, err := ro.Propose(ctx, store.Proposal{TargetID: p.ID, Text: "Read-only fact, changed", ProposedBy: "extract"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := f.post("/proposals/"+pr.ID+"/apply", form, ok); w.Code != http.StatusBadRequest {
+		t.Errorf("apply in a read-only pool: status %d", w.Code)
+	}
+	if got := must(ro.GetProposal(ctx, pr.ID)); got.State != "pending" {
+		t.Errorf("read-only proposal state = %s", got.State)
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }
