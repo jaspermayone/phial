@@ -72,11 +72,11 @@ func readOnly(title string) *mcp.ToolAnnotations {
 }
 
 // additive marks a tool that adds or refreshes a phial and removes nothing.
-// remember and confirm are idempotent for the phial: a second identical call
-// leaves the same text, status and active set. It still refreshes the
-// confirmed time and adds a ledger row.
+// remember and confirm are not idempotent: a second identical call leaves the
+// same text, status and active set, but it refreshes the confirmed time,
+// which ranking uses, and adds a ledger row.
 func additive(title string) *mcp.ToolAnnotations {
-	return &mcp.ToolAnnotations{Title: title, DestructiveHint: ptr(false), IdempotentHint: true, OpenWorldHint: ptr(false)}
+	return &mcp.ToolAnnotations{Title: title, DestructiveHint: ptr(false), OpenWorldHint: ptr(false)}
 }
 
 // changing marks a tool that changes which phials are active: supersede,
