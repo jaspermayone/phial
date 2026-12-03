@@ -703,20 +703,30 @@ func (s *Store) Retract(ctx context.Context, id, reason, actor string) (*Phial, 
 	if reason == "" {
 		return nil, fmt.Errorf("%w: a reason is required", ErrInvalid)
 	}
+	return s.retract(ctx, id, reason, actor, nil)
+}
+
+// retract retracts id; also, when set, runs in the same transaction, so a
+// proposal is marked applied together with the retract or not at all.
+func (s *Store) retract(ctx context.Context, id, reason, actor string, also func(*sql.Tx, time.Time) error) (*Phial, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, fmt.Errorf("%w: a reason is required", ErrInvalid)
+	}
 	return s.updateActive(ctx, id, actor, "retract", reason,
 		`UPDATE phials SET status='retracted', retract_reason=?, updated_at=? WHERE id=? AND status='active'`,
-		func(now time.Time) []any { return []any{reason, ts(now), id} })
+		func(now time.Time) []any { return []any{reason, ts(now), id} }, also)
 }
 
 // Confirm records that an active phial is still true.
 func (s *Store) Confirm(ctx context.Context, id, actor string) (*Phial, error) {
 	return s.updateActive(ctx, id, actor, "confirm", "",
 		`UPDATE phials SET confirmed_at=? WHERE id=? AND status='active'`,
-		func(now time.Time) []any { return []any{ts(now), id} })
+		func(now time.Time) []any { return []any{ts(now), id} }, nil)
 }
 
 // updateActive runs one UPDATE on an active phial and logs it.
-func (s *Store) updateActive(ctx context.Context, id, actor, action, note, q string, args func(time.Time) []any) (*Phial, error) {
+func (s *Store) updateActive(ctx context.Context, id, actor, action, note, q string, args func(time.Time) []any, also func(*sql.Tx, time.Time) error) (*Phial, error) {
 	old, err := s.Get(ctx, id)
 	if err != nil {
 		return nil, err
@@ -739,6 +749,11 @@ func (s *Store) updateActive(ctx context.Context, id, actor, action, note, q str
 	}
 	if err := logTx(tx, now, Entry{Actor: actor, Action: action, PhialID: id, Subject: old.Subject, TextBefore: old.Text, Note: note}); err != nil {
 		return nil, err
+	}
+	if also != nil {
+		if err := also(tx, now); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1679,8 +1694,18 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 	if p.State != "pending" {
 		return nil, fmt.Errorf("%w: proposal %s is %s", ErrInvalid, id, p.State)
 	}
-	state := "rejected"
-	var np *Phial
+	// mark sets the proposal's state, only if it is still pending, so a
+	// resolve that races another one cannot overwrite its result.
+	mark := func(tx *sql.Tx, now time.Time, state string) error {
+		res, err := tx.Exec(`UPDATE proposals SET state=?, resolved_at=?, resolved_by=? WHERE id=? AND state='pending'`, state, ts(now), actor, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return fmt.Errorf("%w: proposal %s is no longer pending", ErrInvalid, id)
+		}
+		return logTx(tx, now, Entry{Actor: actor, Action: "review", PhialID: p.TargetID, Subject: p.Subject, Note: state + " " + id})
+	}
 	if apply && p.Action == "retract" {
 		// A retract keeps another phial ("Repeats ph_x: ..."). If that one is
 		// gone, retracting this one would lose the fact.
@@ -1689,11 +1714,14 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 				return nil, fmt.Errorf("%w: proposal %s retracts %s as a repeat of %s, which is no longer active (superseded or retracted); reject it and run phial dedupe again", ErrInvalid, id, p.TargetID, keep)
 			}
 		}
-		if np, err = s.Retract(ctx, p.TargetID, p.Reason, actor); err != nil {
-			return nil, err
-		}
-		state = "applied"
-	} else if apply {
+		// The retract and the proposal's state commit together.
+		return s.retract(ctx, p.TargetID, p.Reason, actor, func(tx *sql.Tx, now time.Time) error {
+			return mark(tx, now, "applied")
+		})
+	}
+	state := "rejected"
+	var np *Phial
+	if apply {
 		np, err = s.Supersede(ctx, SupersedeInput{ID: p.TargetID, Text: p.Text, Kind: p.Kind, Paths: p.Paths, Origin: "extracted",
 			Actor: actor, Note: "applied proposal " + id, Provenance: Provenance{SessionID: p.SessionID}})
 		if err != nil {
@@ -1706,11 +1734,7 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 		return nil, err
 	}
 	defer tx.Rollback()
-	now := s.Now()
-	if _, err := tx.Exec(`UPDATE proposals SET state=?, resolved_at=?, resolved_by=? WHERE id=?`, state, ts(now), actor, id); err != nil {
-		return nil, err
-	}
-	if err := logTx(tx, now, Entry{Actor: actor, Action: "review", PhialID: p.TargetID, Subject: p.Subject, Note: state + " " + id}); err != nil {
+	if err := mark(tx, s.Now(), state); err != nil {
 		return nil, err
 	}
 	return np, tx.Commit()

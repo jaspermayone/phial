@@ -5,7 +5,9 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/jaspermayone/phial/internal/rank"
 	"github.com/jaspermayone/phial/internal/store"
+	"github.com/jaspermayone/phial/internal/tenant"
 )
 
 func TestReviewBulk(t *testing.T) {
@@ -93,5 +95,82 @@ func TestReviewBulk(t *testing.T) {
 func TestReviewBulkNeedsProposer(t *testing.T) {
 	if _, err := ReviewBulk(context.Background(), view(t), BulkOptions{}); err == nil {
 		t.Fatal("no error without By")
+	}
+}
+
+func TestReviewBulkFilters(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	a := seed(t, v, "authored", "phial deploys to alastor")
+	b := seed(t, v, "extracted", "phial is on alastor")
+	c := seed(t, v, "extracted", "phial runs on alastor host")
+	if _, err := v.Propose(ctx, store.Proposal{Action: "retract", TargetID: b.ID, Text: "Repeats " + a.ID + ": " + a.Text,
+		Reason: "duplicate: same fact", ProposedBy: "dedupe"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Propose(ctx, store.Proposal{Action: "retract", TargetID: c.ID, Text: "Repeats " + a.ID + ": " + a.Text,
+		Reason: "duplicate: same fact, but distinct host", ProposedBy: "dedupe"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Propose(ctx, store.Proposal{TargetID: a.ID, Text: "phial deploys to alastor via deploy-rs",
+		Reason: "duplicate: refines", ProposedBy: "dedupe"}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		o    BulkOptions
+		want int
+	}{
+		{"all", BulkOptions{By: "dedupe"}, 3},
+		{"supersede only", BulkOptions{By: "dedupe", Action: "supersede"}, 1},
+		{"match and exclude", BulkOptions{By: "dedupe", Match: regexp.MustCompile(`same fact`), Exclude: regexp.MustCompile(`distinct`)}, 1},
+		{"other proposer", BulkOptions{By: "jsp"}, 0},
+	}
+	for _, tc := range cases {
+		res, err := ReviewBulk(ctx, v, tc.o)
+		if err != nil || res.Selected != tc.want {
+			t.Errorf("%s: selected %d, want %d (%v)", tc.name, res.Selected, tc.want, err)
+		}
+	}
+
+	// A cancelled context resolves nothing and returns its error.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if res, err := ReviewBulk(cctx, v, BulkOptions{By: "dedupe", Accept: true, Apply: true}); err == nil || res.Done != 0 {
+		t.Fatalf("cancelled: %+v %v", res, err)
+	}
+	if ps, _ := v.Proposals(ctx, "pending", 10); len(ps) != 3 {
+		t.Fatalf("cancelled run resolved proposals: %d pending", len(ps))
+	}
+}
+
+func TestReviewBulkSkipsPools(t *testing.T) {
+	ctx := context.Background()
+	m, err := tenant.New(t.TempDir(), rank.Default(), []tenant.Pool{
+		{Name: "crane", Members: []string{"jsp"}, Subjects: []string{"areas/crane"}},
+	}, []string{"jsp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+	v, err := m.View("jsp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _, _ := v.Remember(ctx, store.RememberInput{Subject: "areas/crane", Kind: "fact", Text: "crane ships on Fridays"})
+	b, _, _ := v.Remember(ctx, store.RememberInput{Subject: "areas/crane", Kind: "fact", Text: "crane releases every Friday"})
+	p, err := v.Propose(ctx, store.Proposal{Action: "retract", TargetID: b.ID, Text: "Repeats " + a.ID + ": " + a.Text, Reason: "duplicate", ProposedBy: "dedupe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ReviewBulk(ctx, v, BulkOptions{By: "dedupe", Accept: true, Apply: true})
+	if err != nil || res.Selected != 0 {
+		t.Fatalf("pool proposal selected: %+v %v", res, err)
+	}
+	if got, _ := v.Proposals(ctx, "pending", 10); len(got) != 1 || got[0].ID != p.ID || got[0].Pool != "crane" {
+		t.Fatalf("pool proposal changed: %+v", got)
+	}
+	if _, err := ReviewBulk(ctx, v, BulkOptions{By: "dedupe", Action: "merge"}); err == nil {
+		t.Fatal("accepted an unknown action")
 	}
 }

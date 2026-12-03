@@ -549,6 +549,10 @@ func bulkCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if res.Selected == 0 {
+		// A typo in --by must not look like a finished run.
+		return fmt.Errorf("no pending proposal from %q matched; check --by, --action and the regexps", *by)
+	}
 	done := map[string]string{"apply": "applied", "reject": "rejected"}[*do]
 	if *apply {
 		fmt.Printf("%d pending, %d selected: %d %s, %d failed\n", res.Pending, res.Selected, res.Done, done, res.Failed)
@@ -556,7 +560,7 @@ func bulkCmd(ctx context.Context, args []string) error {
 		fmt.Printf("%d pending, %d selected: %d would be %s (dry run)\n", res.Pending, res.Selected, res.Selected, done)
 	}
 	if res.Failed > 0 {
-		return fmt.Errorf("%d proposal(s) failed; they stay pending", res.Failed)
+		return fmt.Errorf("%d proposal(s) failed and were not resolved by this pass; see the log", res.Failed)
 	}
 	return nil
 }
