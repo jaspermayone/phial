@@ -34,7 +34,7 @@ func TestHTTPHandlerRebindingGuard(t *testing.T) {
 		authed bool
 		want   int
 	}{{false, http.StatusForbidden}, {true, http.StatusOK}} {
-		srv := httptest.NewServer(HTTPHandler(resolve, tc.authed))
+		srv := httptest.NewServer(HTTPHandler(resolve, tc.authed, Options{}))
 		req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(body))
 		req.Host = "rebind.example"
 		req.Header.Set("Content-Type", "application/json")
@@ -57,6 +57,6 @@ func BenchmarkNew(b *testing.B) {
 	v := view(b)
 	b.ReportAllocs()
 	for b.Loop() {
-		New(v)
+		New(v, Options{})
 	}
 }

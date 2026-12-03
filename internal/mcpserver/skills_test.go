@@ -23,7 +23,7 @@ func connectSkills(t *testing.T, version string) *mcp.ClientSession {
 	_, v := connect(t)
 	ctx := context.Background()
 	ct, stt := mcp.NewInMemoryTransports()
-	if _, err := New(v).Connect(ctx, stt, nil); err != nil {
+	if _, err := New(v, testOptions).Connect(ctx, stt, nil); err != nil {
 		t.Fatal(err)
 	}
 	c := mcp.NewClient(&mcp.Implementation{Name: "skills-test"}, nil)

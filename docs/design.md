@@ -156,6 +156,7 @@ erDiagram
     text target_id FK
     text reason
     text state
+    text source
   }
   receipt {
     text phial_id FK
@@ -174,6 +175,8 @@ Notes:
   area names and aliases, and links the remote when the name matches.
 - Migration `001_init.sql` holds every table above except `session` and `proposal`, which come
   with milestones 4 and 5. The store also keeps `purge_log` (ID, reason, time; never the text).
+- Migration `004_proposal_source.sql` adds `proposals.source`: empty for extraction and dedupe,
+  `mcp` for an agent's change to a shared pool (7.5).
 - Backups: `phial backup <dir>` writes the SQLite files and an NDJSON export, one phial per line.
   The NDJSON format is versioned and is the import format too.
 
@@ -244,10 +247,10 @@ The server exposes MCP and HTTP. The MCP tools:
 | `outline` | The tree for a subject or path prefix, at depth 1 to 3. |
 | `read` | One subject rendered as markdown from its active phials. Same shape as lard's `memory_read`, so old prompts keep working. |
 | `remember` | Make a phial. Arguments: `text`, `subject`, `kind`, `paths`, optional `locus`, `session_id`, `checkpoint_id`. |
-| `supersede` | Replace a phial with new text. |
-| `retract` | Mark a phial as no longer true, with a reason. |
+| `supersede` | Replace a phial with new text. In a shared pool, it files a proposal and changes nothing (7.5). |
+| `retract` | Mark a phial as no longer true, with a reason. In a shared pool, it files a proposal and changes nothing (7.5). |
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
-| `review` | List, apply or reject pending proposals. |
+| `review` | List pending proposals, or give the link to one in the web UI. It never applies or rejects (7.5). |
 
 The server also serves three skills with the longer procedures (section 7.4).
 
@@ -493,6 +496,109 @@ sequenceDiagram
   S-->>C: SKILL.md text
   C->>C: check size, sha256 digest and frontmatter against the entry
 ```
+
+### 7.5 Decisions in the web UI
+
+A proposal waits for a person, and a change to a shared pool affects other people. MCP never
+makes these changes. A person makes them in phial's web UI, in a browser session that the agent
+does not have.
+
+- `review` with an `id` returns a link to the proposal's page. It never applies or rejects. The
+  optional `action` is only the agent's suggestion.
+- `retract` and `supersede` of a phial in a shared pool do not change the phial. They file a
+  `retract` or `supersede` proposal with `proposed_by` set to the caller, and return the link. A
+  second identical call returns the same pending proposal. A supersede proposal keeps the text,
+  kind, paths and why, but not loci or provenance.
+- `retract` and `supersede` in the caller's own store work as before.
+- These proposals have `source = mcp`. Apply records an MCP supersede with origin `authored`, not
+  `extracted`. Apply never reads a kept phial from the text of an MCP retract: only a dedupe
+  retract ("Repeats ph_x: ...") names one.
+- A proposal in a pool that the caller can only read gets an error, not a link.
+
+The link is `<public_url>/proposals/<proposal id>`. phial builds it from `public_url` in the
+config, never from the request's Host header. With no `public_url`, the link is the path only.
+
+The page `GET /proposals/{id}` shows the action, subject, pool, proposer, reason and diff. The
+apply and reject buttons come before the text, so a long proposal cannot move them. Below them,
+the page shows everything that Apply writes in full: the text, the stored retract reason, and the
+kind and paths when they change. A long text scrolls in its box. `POST /proposals/{id}/{action}`
+resolves it.
+
+Limits that `store.Propose` applies:
+
+- A proposal text that Apply writes, and every reason, has at most 2,000 characters
+  (`MaxProposalText`). A dedupe retract quotes the phial it keeps, which can be longer, and Apply
+  does not write that quote. Extraction drops a candidate over the limit, with a log line.
+- One proposer has at most 20 pending `mcp` proposals in one store (`MaxPendingMCP`). Above that,
+  `retract` and `supersede` in a pool fail with an error that says so. Extraction and dedupe are
+  not counted.
+- The kind must be a known kind. A proposal that repeats a pending one with the same target,
+  action and text returns that one.
+- Apply of a supersede, or of a retract, and the proposal's new state commit in one transaction.
+  So an apply and a reject that run at the same time cannot disagree.
+
+How the link reaches the user:
+
+- When the client declares URL-mode elicitation (`elicitation.url`) and `public_url` is set, the
+  tool returns a multi round-trip input request (SEP-2322) in URL mode. The client shows the link
+  and calls the tool again. On 2025-11-25 over a stateful session, the SDK's server middleware
+  sends `elicitation/create` itself. `canElicitURL` in `internal/mcpserver/decide.go` is the one
+  place that decides.
+- Otherwise the link is in the tool result as text, with a sentence that the user must decide
+  there. A stateless HTTP handler cannot send a request to a 2025-11-25 client and does not know
+  its capabilities, so such a client always gets the text. Nothing needs a stateful session.
+- The retry, and any input response, only reports the proposal's state. It is never consent.
+  phial does not send `notifications/elicitation/complete`: the web UI and the MCP request do not
+  share a session. The agent calls `review` with the id to see the result.
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant C as MCP client
+  participant S as phial MCP
+  participant U as Person
+  participant W as phial web UI
+  A->>C: retract(id in a pool, reason)
+  C->>S: tools/call retract
+  S->>S: Propose(retract), phial stays active
+  alt client declares elicitation.url
+    S-->>C: input required: url <public_url>/proposals/pr_x
+    C->>U: open the link?
+    C->>S: tools/call retract + inputResponses
+    S-->>C: "changed nothing, pr_x is still pending"
+  else no URL mode
+    S-->>C: text with the link
+  end
+  C-->>A: tool result
+  U->>W: GET /proposals/pr_x (session cookie)
+  U->>W: POST /proposals/pr_x/apply (cookie + CSRF token + Origin)
+  W->>W: Resolve(pr_x)
+  A->>S: review(id pr_x)
+  S-->>A: "pr_x is applied by jsp"
+```
+
+Threat model. The agent and its MCP client hold the MCP credential: the bearer token in mode
+`token`, or an OAuth access token in mode `oauth`. With this design, a client with that credential
+can no longer resolve a proposal, or retract or supersede a phial in a shared pool, through MCP.
+It can only file proposals. The checks that hold this:
+
+- The web routes take only the `phial_session` cookie. They never read an `Authorization`
+  header, so a bearer token gets 401 on a POST and a redirect to `/login` on a GET.
+- Every POST needs the session's CSRF token. An `Origin` header, when the browser sends one, must
+  equal the origin of `public_url`, or the Host when `public_url` is empty. The cookie is
+  `HttpOnly` and `SameSite=Lax`.
+- Forged `inputResponses` or `requestState` in a first call change nothing. They only make the
+  tool report the state of a proposal that the caller can already read.
+
+What this does not cover:
+
+- With `ui_login = token`, `/login` takes the server token. In mode `token` that is also the MCP
+  bearer token, so a client that holds it can sign in to the web UI and resolve proposals. Only
+  `ui_login = oauth` keeps the decision out of the agent's reach. In mode `none` there is no
+  boundary.
+- `/api/retract` and `/api/supersede` take the bearer token and change pool phials directly.
+  Nothing in this repo calls them.
+- The CLI acts on the stores directly. A person runs it.
 
 ## 8. Write path: sessions
 

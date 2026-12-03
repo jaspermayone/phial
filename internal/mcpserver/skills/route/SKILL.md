@@ -105,5 +105,6 @@ reason is a `decision`, not a `fact`.
   Postgres store in v2.3".
 - `confirm`: call it only after you checked the phial against the repo, the live system or the
   user. It resets the age of the phial for ranking.
-- A phial in a shared pool can be by another person. Ask the user before you supersede or
-  retract it.
+- A phial in a shared pool can be by another person. In a shared pool, `supersede` and
+  `retract` change nothing: they file a proposal and return a link, and the user decides in
+  phial's web UI. Give the user the link.
