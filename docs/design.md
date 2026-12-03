@@ -176,7 +176,7 @@ Notes:
 - Migration `001_init.sql` holds every table above except `session` and `proposal`, which come
   with milestones 4 and 5. The store also keeps `purge_log` (ID, reason, time; never the text).
 - Migration `004_proposal_source.sql` adds `proposals.source`: empty for extraction and dedupe,
-  `mcp` for an agent's change to a shared pool (7.3).
+  `mcp` for an agent's change to a shared pool (7.5).
 - Backups: `phial backup <dir>` writes the SQLite files and an NDJSON export, one phial per line.
   The NDJSON format is versioned and is the import format too.
 
@@ -247,10 +247,12 @@ The server exposes MCP and HTTP. The MCP tools:
 | `outline` | The tree for a subject or path prefix, at depth 1 to 3. |
 | `read` | One subject rendered as markdown from its active phials. Same shape as lard's `memory_read`, so old prompts keep working. |
 | `remember` | Make a phial. Arguments: `text`, `subject`, `kind`, `paths`, optional `locus`, `session_id`, `checkpoint_id`. |
-| `supersede` | Replace a phial with new text. In a shared pool, it files a proposal and changes nothing (7.3). |
-| `retract` | Mark a phial as no longer true, with a reason. In a shared pool, it files a proposal and changes nothing (7.3). |
+| `supersede` | Replace a phial with new text. In a shared pool, it files a proposal and changes nothing (7.5). |
+| `retract` | Mark a phial as no longer true, with a reason. In a shared pool, it files a proposal and changes nothing (7.5). |
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
-| `review` | List pending proposals, or give the link to one in the web UI. It never applies or rejects (7.3). |
+| `review` | List pending proposals, or give the link to one in the web UI. It never applies or rejects (7.5). |
+
+The server also serves three skills with the longer procedures (section 7.4).
 
 Each read records a receipt. `phial stats` (alias `phial vitality`) is a read-only report on use and
 health. It shows the most served phials, the active phials that agents never get (candidates to
@@ -387,7 +389,115 @@ Clean-up commands, all dry runs unless `--apply` is given:
 - Applying a retract retracts the phial and marks the proposal in one transaction. A proposal
   is only marked when it is still pending, so two reviews of one proposal cannot both win.
 
-### 7.3 Decisions in the web UI
+### 7.3 MCP transport
+
+The server serves MCP at `/mcp` over streamable HTTP, with the go-sdk handler in stateless mode
+(`internal/mcpserver`). It speaks protocol revision 2026-07-28 and the older streamable HTTP
+revisions down to 2025-03-26, and the tests cover 2026-07-28, 2025-11-25 and 2025-03-26. It does
+not serve the HTTP+SSE transport of 2024-11-05. The go-sdk accepts 2026-07-28 only from a stateless handler. A stateful handler makes
+each client negotiate down to 2025-11-25.
+
+Stateless means that each POST is one complete exchange. The SDK opens a temporary session for
+the request and closes it when the response ends. The server sets no `Mcp-Session-Id`, and it
+answers GET and DELETE with 405. Thus there is no standalone SSE stream, no resumability and no
+server-to-client request that waits for a later answer.
+
+A client at 2026-07-28 starts with `server/discover` and sends the protocol version in the `_meta`
+of each request:
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client (2026-07-28)
+  participant G as guard (auth, identity)
+  participant H as /mcp handler (stateless)
+  C->>G: POST server/discover, MCP-Protocol-Version 2026-07-28
+  G->>H: request with identity
+  H-->>C: supportedVersions, capabilities, instructions, cacheScope private
+  C->>G: POST tools/call recall, _meta protocolVersion 2026-07-28
+  G->>H: request with identity
+  H-->>C: result
+```
+
+A client at 2025-11-25 or older still uses the `initialize` handshake. The handler answers it
+without a session ID. The client then sends each request with its `MCP-Protocol-Version` header.
+Its GET for the standalone stream gets 405, which the transport spec permits, and it continues
+without that stream:
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client (2025-11-25)
+  participant H as /mcp handler (stateless)
+  C->>H: POST initialize, protocolVersion 2025-11-25
+  H-->>C: result, no Mcp-Session-Id
+  C->>H: POST notifications/initialized
+  H-->>C: 202
+  C->>H: GET (standalone SSE stream)
+  H-->>C: 405 Method Not Allowed
+  C->>H: POST tools/call, MCP-Protocol-Version 2025-11-25
+  H-->>C: result
+```
+
+Rules:
+
+- The guard in `internal/httpapi` puts an identity on each request before the handler sees it.
+  The handler keeps one MCP server per identity, because a tool handler does not see the request.
+  The cache also saves work: a new server costs about 0.9 ms and 0.7 MB (`BenchmarkNew`), and the
+  SDK asks for a server on each request.
+- Each cacheable result (`server/discover` and the list results) carries `cacheScope: private`
+  and `ttlMs: 0`. Only the caller's own client can cache it.
+- With auth off, the SDK's DNS-rebinding guard stays on. With auth on, it is off, because the
+  bearer token does that work.
+- Before 2026-12, the handler was stateful, and a keep-alive loop pinged each session every 30
+  seconds. The loop kept the idle standalone SSE stream busy, because Claude Code cut that stream
+  after 720 seconds on 2026-11-01. The stateless handler has no such stream, so the loop is gone.
+
+### 7.4 Skills
+
+The MCP server publishes Agent Skills through the MCP Skills extension
+(`io.modelcontextprotocol/skills`). The server instructions keep the core read and write rules,
+because some clients do not load skills (claude.ai connectors, `claude -p`, the Agent SDK). The
+skills hold the longer procedures, and an agent loads one only when it needs it. Claude Code
+shows them as `phial:<skill>`.
+
+| Skill | Use |
+| --- | --- |
+| `triage` | Work through the proposals in `review` with the user, one at a time, shared pools included. |
+| `route` | Choose the subject, kind, paths and loci of a new phial, and choose between remember, supersede, retract and confirm. |
+| `maintain` | Clean up one subject: duplicates, contradictions, stale, orphaned and overlong phials, each checked against the code or the live system. |
+
+How it works:
+
+- The skills are files under `internal/mcpserver/skills/<name>/SKILL.md`, embedded in the binary
+  with `go:embed`. The directory name must equal the frontmatter `name`, and a test checks it.
+- The server declares the `resources` capability and the extension. It serves `skills/list`
+  and `skills/get`, and each file through `resources/read` at `skill://<name>/<path>`.
+- Each entry carries the full frontmatter and a manifest of every file, with the `sha256:` digest
+  and the byte size of the bytes that `resources/read` serves. The client verifies them.
+- Results carry `ttlMs` (one hour) and `cacheScope: public`. A `skills/get` or `resources/read`
+  of an unknown URI returns `-32602`.
+- The extension is specified for protocol revision 2026-07-28, and Claude Code loads MCP skills
+  only at that revision. The methods also answer at 2025-11-25, without the cache hints.
+
+Security: skill content becomes model instructions. Phial text and subject descriptions in
+shared pools are written by other people, and phial text is data. So the skills are static. They
+never contain phial text, subject descriptions or any other store data. The content is the same
+for every identity, which is why the cache scope is `public`.
+
+```mermaid
+sequenceDiagram
+  participant C as Claude Code
+  participant S as phial MCP server
+  C->>S: server/discover (2026-07-28)
+  S-->>C: capabilities: resources, extensions["io.modelcontextprotocol/skills"]
+  C->>S: skills/list
+  S-->>C: triage, route, maintain (frontmatter + file manifests)
+  Note over C: model sees phial:triage, phial:route, phial:maintain
+  C->>S: resources/read skill://triage/SKILL.md (when the model needs it)
+  S-->>C: SKILL.md text
+  C->>C: check size, sha256 digest and frontmatter against the entry
+```
+
+### 7.5 Decisions in the web UI
 
 A proposal waits for a person, and a change to a shared pool affects other people. MCP never
 makes these changes. A person makes them in phial's web UI, in a browser session that the agent
@@ -697,6 +807,7 @@ when it is installed and a word search otherwise. 6 is in progress in `jaspermay
 | 2026-10-31 | One store per user; only allowed users get one. Shared pools with members and readers, config-managed. |
 | 2026-10-31 | Every phial records its author, and every write is a ledger row with before and after text. |
 | 2026-10-31 | phial reuses the Authentik provider `lard` (client id `lard`) rather than a new provider. |
+| 2026-12-03 | Serve MCP statelessly at protocol revision 2026-07-28, and keep the older revisions for older clients. |
 
 ## 14. Open questions
 

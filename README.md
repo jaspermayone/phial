@@ -159,7 +159,7 @@ kept forever, and old or stale ones rank lower.
 
 MCP never applies or rejects a proposal, and it never retracts or supersedes a phial in a shared
 pool. It files a proposal and gives a link to `<public_url>/proposals/<id>`, where the user
-decides in the web UI. See section 7.3 of `docs/design.md`.
+decides in the web UI. See section 7.5 of `docs/design.md`.
 
 ## Configuration
 

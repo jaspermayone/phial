@@ -208,3 +208,55 @@ func TestReadAndOutline(t *testing.T) {
 		t.Fatalf("read of a missing subject should fail: %s", out)
 	}
 }
+
+func TestToolAnnotations(t *testing.T) {
+	cs, _ := connect(t)
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type want struct{ readOnly, destructive, idempotent bool }
+	wants := map[string]want{
+		"get_context": {true, false, false},
+		"recall":      {true, false, false},
+		"outline":     {true, false, false},
+		"read":        {true, false, false},
+		"changes":     {true, false, false},
+		"remember":    {false, false, false},
+		"confirm":     {false, false, false},
+		"supersede":   {false, true, false},
+		"retract":     {false, true, false},
+		"review":      {true, false, false},
+	}
+	if len(res.Tools) != len(wants) {
+		t.Errorf("got %d tools, want %d", len(res.Tools), len(wants))
+	}
+	for _, tool := range res.Tools {
+		w, ok := wants[tool.Name]
+		if !ok {
+			t.Errorf("unexpected tool %s", tool.Name)
+			continue
+		}
+		a := tool.Annotations
+		if a == nil {
+			t.Errorf("%s: no annotations", tool.Name)
+			continue
+		}
+		if a.Title == "" {
+			t.Errorf("%s: no title", tool.Name)
+		}
+		if a.ReadOnlyHint != w.readOnly {
+			t.Errorf("%s: ReadOnlyHint = %v, want %v", tool.Name, a.ReadOnlyHint, w.readOnly)
+		}
+		if a.IdempotentHint != w.idempotent {
+			t.Errorf("%s: IdempotentHint = %v, want %v", tool.Name, a.IdempotentHint, w.idempotent)
+		}
+		if a.OpenWorldHint == nil || *a.OpenWorldHint {
+			t.Errorf("%s: OpenWorldHint must be false", tool.Name)
+		}
+		// DestructiveHint only has meaning for a tool that is not read-only.
+		if !w.readOnly && (a.DestructiveHint == nil || *a.DestructiveHint != w.destructive) {
+			t.Errorf("%s: DestructiveHint = %v, want %v", tool.Name, a.DestructiveHint, w.destructive)
+		}
+	}
+}

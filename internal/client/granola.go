@@ -224,7 +224,10 @@ func FetchGranolaBrief(ctx context.Context, c *Config) (string, error) {
 		MaxRetries:           -1,
 	}
 	cl := mcp.NewClient(&mcp.Implementation{Name: "phial-client", Version: Version}, nil)
-	cs, err := cl.Connect(ctx, transport, nil)
+	// Pin 2025-11-25 until Granola's server supports 2026-07-28. Without the
+	// pin, the client sends server/discover first, and an auth proxy page or
+	// another unexpected answer stops the brief fetch.
+	cs, err := cl.Connect(ctx, transport, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
 	if err != nil {
 		return "", fmt.Errorf("granola: %w", err)
 	}
