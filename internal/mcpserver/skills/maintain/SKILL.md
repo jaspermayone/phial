@@ -28,9 +28,15 @@ the procedure to make one subject correct again.
 3. **Make a list of findings.** Look for:
    - **Duplicates.** Two active phials state the same fact.
    - **Contradictions.** Two active phials cannot both be true.
-   - **Stale anchors.** The label `(stale: <symbol> not found)` means the code symbol is gone.
-   - **Moved anchors.** The label `(moved: <old path>)` means the file moved.
-   - **Orphaned anchors.** The label `(orphaned: repo not found)` means the repo was not found.
+   - **Stale anchors.** A label that starts with `(stale:` means that `verify` did not find the
+     anchor. The note says what is missing: `<file> does not exist`, `<symbol> not found in
+     <file>` or `<symbol> not found in the repo`.
+   - **Moved anchors.** A label that starts with `(moved:` means that the code still exists in
+     another place. `<file> is now <path>` means the file moved. `<symbol> is no longer in
+     <file>` means the symbol moved to another file. Do not retract a phial only because its
+     anchor moved.
+   - **Orphaned anchors.** The label `(orphaned: see verify)` means the anchor is orphaned and
+     the server has no note. Run `verify` in the repo to get the reason.
    - **Overlong phials.** One phial holds several facts.
    - **Wrong subject.** A cross-project preference sits in an area, or a project fact sits in a
      topic.
@@ -53,8 +59,9 @@ the procedure to make one subject correct again.
    | No longer true, nothing replaces it | `retract` with a reason |
    | Duplicate | `retract` the phial that adds nothing, with the reason `Repeats <kept id>`. Keep the phial that a person recorded on purpose over an extracted one, then the more specific text. |
    | Contradiction | `supersede` the wrong phial with the correct text, or `retract` it |
-   | Stale or moved anchor, the fact is still true | `supersede` with the same text and the new `loci` |
-   | Stale anchor, the code was removed | `retract`, or `supersede` without the anchor if the fact is still true |
+   | Stale or moved anchor, the fact is still true | `supersede` with the same text, the new `loci` and `repo` set to the git remote |
+   | Stale anchor, the code was removed, the fact is false | `retract` with a reason |
+   | Stale anchor, the code was removed, the fact is still true | `remember` the fact again with no `loci`, then `retract` the old phial with the reason `Replaced by <new id>`. A `supersede` with no `loci` keeps the old anchors, so it does not remove a stale anchor. |
    | Orphaned anchor | Find out if the repo was renamed, moved or archived. Supersede with the new `repo` and `loci`, or retract. |
    | Overlong phial | `remember` each fact as its own phial, then `retract` the long one with the reason `Split into <ids>` |
    | Wrong subject | `remember` it in the correct subject, then `retract` the old one with the reason `Moved to <subject>` |
@@ -66,7 +73,7 @@ the procedure to make one subject correct again.
 
 - The `verify` tool of phial-client checks the code anchors of the current checkout and updates
   the stale and orphaned labels. Run it first, if it is available.
-- The server operator can run `phial dedupe --subject S` on the phial server. It files retract
-  proposals for duplicates, and the `triage` skill then reviews them. You cannot run it through
-  MCP.
+- The server operator can run `phial dedupe --subject S --apply` on the phial server. It files
+  retract proposals for duplicates, and the `triage` skill then reviews them. Without `--apply`
+  it only reports. You cannot run it through MCP.
 - `phial rank-report` on the server lists the active phials with the lowest scores.

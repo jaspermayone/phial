@@ -28,7 +28,8 @@ you apply or reject it only after the user agrees.
    - for a supersede, the target phial ID and a word diff: `[-removed-]` and `{+added+}`,
    - for a retract, the phial to retract and the phial that it repeats.
 2. If there are no proposals, tell the user and stop.
-3. Tell the user how many proposals there are, and how many are in shared pools.
+3. Tell the user how many proposals the list shows, and how many are in shared pools. The list
+   shows at most 50 proposals from each store, so the real count can be higher.
 4. Take the proposals one at a time. For each proposal:
    1. Show the proposal ID, the subject, the action, the proposer, the reason and the diff.
    2. If you need more context, call `read` on the subject, `recall` with words from the
@@ -37,7 +38,9 @@ you apply or reject it only after the user agrees.
       `git log`, or run a read-only command.
    4. Give a recommendation, apply or reject, with one sentence that says why.
    5. Wait for the user. Then call `review` with `id` and `action` set to `apply` or `reject`.
-5. After the last proposal, tell the user how many you applied, rejected and left pending.
+5. After the last proposal in the list, call `review` with no arguments again. Continue until it
+   says that no proposals wait for review, or until the user stops.
+6. Tell the user how many you applied, rejected and left pending.
 
 ## Kinds of proposal
 
@@ -77,7 +80,11 @@ resolve them in bulk with the admin CLI on the phial server:
 
 - `phial review-bulk --by NAME --do apply|reject`, with `--action`, `--match RE` or
   `--exclude RE` to narrow the set. It is a dry run until `--apply` is given.
-- `phial review-triage --judge` sorts proposals by meaning and resolves the rewordings.
+  It skips proposals in shared pools.
+- `phial review-triage --judge --apply` sorts proposals by meaning and resolves the
+  rewordings. Without `--apply` it only counts. It also acts on proposals in the shared pools
+  that the identity can write, and every member of those pools sees the result. Say so before
+  you suggest it.
 
-These commands do not touch shared pools. You cannot run them through MCP. Tell the user about
+You cannot run these commands through MCP. Tell the user about
 them when the queue is long, and continue one at a time only if the user wants that.
