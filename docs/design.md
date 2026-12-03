@@ -387,8 +387,9 @@ Clean-up commands, all dry runs unless `--apply` is given:
 ### 7.3 MCP transport
 
 The server serves MCP at `/mcp` over streamable HTTP, with the go-sdk handler in stateless mode
-(`internal/mcpserver`). It speaks protocol revision 2026-07-28 and the older revisions down to
-2024-11-05 (tests cover 2026-07-28, 2025-11-25 and 2025-03-26). The go-sdk accepts 2026-07-28 only from a stateless handler. A stateful handler makes
+(`internal/mcpserver`). It speaks protocol revision 2026-07-28 and the older streamable HTTP
+revisions down to 2025-03-26, and the tests cover 2026-07-28, 2025-11-25 and 2025-03-26. It does
+not serve the HTTP+SSE transport of 2024-11-05. The go-sdk accepts 2026-07-28 only from a stateless handler. A stateful handler makes
 each client negotiate down to 2025-11-25.
 
 Stateless means that each POST is one complete exchange. The SDK opens a temporary session for

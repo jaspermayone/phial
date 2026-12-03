@@ -128,6 +128,13 @@ func TestMCPProtocolVersions(t *testing.T) {
 				if txt := res.Content[0].(*mcp.TextContent).Text; !strings.Contains(txt, "Name: Jasper") {
 					t.Fatalf("recall over HTTP: %s", txt)
 				}
+				res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "remember", Arguments: map[string]any{"subject": "profile", "text": "Writes over " + version}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.IsError {
+					t.Fatalf("remember over HTTP: %s", res.Content[0].(*mcp.TextContent).Text)
+				}
 
 				w.mu.Lock()
 				defer w.mu.Unlock()
