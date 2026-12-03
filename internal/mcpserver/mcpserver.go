@@ -347,11 +347,36 @@ type retractArgs struct {
 	Reason string `json:"reason" jsonschema:"why it is no longer true"`
 }
 
-func (h *handlers) retract(ctx context.Context, _ *mcp.CallToolRequest, a retractArgs) (*mcp.CallToolResult, any, error) {
+// retract asks the user first when the phial lives in a shared pool and the
+// client can show a form. A pool retract hides the phial from every member,
+// and phial has no undo for it. A retract in the user's own store needs no
+// form: the instructions tell the agent to retract facts that stopped being
+// true.
+func (h *handlers) retract(ctx context.Context, req *mcp.CallToolRequest, a retractArgs) (*mcp.CallToolResult, any, error) {
+	note := ""
+	if canElicitForm(req) {
+		src, p, err := h.v.Where(ctx, a.ID)
+		// Ask only when the retract can succeed. Otherwise v.Retract below
+		// returns the error, with no form.
+		if err == nil && src.Pool != "" && src.Write && p.Status == store.StatusActive && strings.TrimSpace(a.Reason) != "" {
+			state := retractState(a.ID)
+			ans, answered, err := readAnswer(req, state, retractChoices)
+			if err != nil {
+				return fail(fmt.Errorf("%w; nothing changed", err))
+			}
+			if !answered {
+				return askConfirm(retractMessage(p, a.Reason), state, retractChoices, "retract or keep"), nil, nil
+			}
+			if ans.action != "accept" || ans.decision != "retract" {
+				return noChange(ans, a.ID+" is still active"), nil, nil
+			}
+			note = ans.note
+		}
+	}
 	if _, err := h.v.Retract(ctx, a.ID, a.Reason); err != nil {
 		return fail(err)
 	}
-	return text("Retracted " + a.ID + "."), nil, nil
+	return text(withNote("Retracted "+a.ID+".", note)), nil, nil
 }
 
 type confirmArgs struct {
@@ -390,7 +415,10 @@ type reviewArgs struct {
 	Action string `json:"action,omitempty" jsonschema:"apply or reject"`
 }
 
-func (h *handlers) review(ctx context.Context, _ *mcp.CallToolRequest, a reviewArgs) (*mcp.CallToolResult, any, error) {
+// review lists proposals, or applies or rejects one. To apply or reject, it
+// asks the user with a form when the client can show one, and it does what
+// the user chose.
+func (h *handlers) review(ctx context.Context, req *mcp.CallToolRequest, a reviewArgs) (*mcp.CallToolResult, any, error) {
 	if a.ID == "" {
 		ps, err := h.v.Proposals(ctx, "", 50)
 		if err != nil {
@@ -402,35 +430,52 @@ func (h *handlers) review(ctx context.Context, _ *mcp.CallToolRequest, a reviewA
 		var b strings.Builder
 		fmt.Fprintf(&b, "%d proposal(s). Call review with id and action apply or reject.\n\n", len(ps))
 		for _, p := range ps {
-			fmt.Fprintf(&b, "- [%s] %s in %s", p.ID, p.Action, p.Subject)
-			if p.Pool != "" {
-				fmt.Fprintf(&b, " (shared: %s)", p.Pool)
-			}
-			fmt.Fprintf(&b, " · by %s · %s\n", p.ProposedBy, p.Reason)
-			if p.Action == "retract" && p.Target != nil {
-				fmt.Fprintf(&b, "    retract [%s]: %s\n    because: %s\n", p.Target.ID, p.Target.Text, p.Text)
-			} else if p.Target != nil {
-				fmt.Fprintf(&b, "    target [%s]: %s\n", p.Target.ID, render.Diff(p.Target.Text, p.Text))
-			} else {
-				fmt.Fprintf(&b, "    + %s\n", p.Text)
-			}
+			proposalLines(&b, p)
 		}
 		return text(b.String()), nil, nil
 	}
-	switch a.Action {
-	case "apply":
+	if a.Action != "apply" && a.Action != "reject" {
+		return fail(errors.New("action must be apply or reject"))
+	}
+	action, note := a.Action, ""
+	if canElicitForm(req) {
+		// The agent's action is only shown in the form. The user's choice
+		// decides.
+		state := reviewState(a.ID)
+		ans, answered, err := readAnswer(req, state, reviewChoices)
+		if err != nil {
+			return fail(fmt.Errorf("%w; nothing changed", err))
+		}
+		if !answered {
+			p, err := h.v.Proposal(ctx, a.ID)
+			if err != nil {
+				return fail(err)
+			}
+			if p.State != "pending" {
+				return fail(fmt.Errorf("proposal %s is %s; nothing changed", a.ID, p.State))
+			}
+			return askConfirm(reviewMessage(p, a.Action), state, reviewChoices, "apply, reject or skip"), nil, nil
+		}
+		if ans.action != "accept" || ans.decision == "skip" {
+			return noChange(ans, a.ID+" is still pending"), nil, nil
+		}
+		action, note = ans.decision, ans.note
+	}
+	prefix := ""
+	if action != a.Action {
+		prefix = fmt.Sprintf("The user chose %s, not %s. ", action, a.Action)
+	}
+	if action == "apply" {
 		p, err := h.v.Resolve(ctx, a.ID, true)
 		if err != nil {
 			return fail(err)
 		}
-		return text("Applied " + a.ID + ":\n" + render.Line(p, nil, h.now(), render.Options{})), nil, nil
-	case "reject":
-		if _, err := h.v.Resolve(ctx, a.ID, false); err != nil {
-			return fail(err)
-		}
-		return text("Rejected " + a.ID + "."), nil, nil
+		return text(withNote(prefix+"Applied "+a.ID+":\n"+render.Line(p, nil, h.now(), render.Options{}), note)), nil, nil
 	}
-	return fail(errors.New("action must be apply or reject"))
+	if _, err := h.v.Resolve(ctx, a.ID, false); err != nil {
+		return fail(err)
+	}
+	return text(withNote(prefix+"Rejected "+a.ID+".", note)), nil, nil
 }
 
 // keepAliveEvery is how often each live session gets a ping. A session's

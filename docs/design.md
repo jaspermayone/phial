@@ -245,9 +245,9 @@ The server exposes MCP and HTTP. The MCP tools:
 | `read` | One subject rendered as markdown from its active phials. Same shape as lard's `memory_read`, so old prompts keep working. |
 | `remember` | Make a phial. Arguments: `text`, `subject`, `kind`, `paths`, optional `locus`, `session_id`, `checkpoint_id`. |
 | `supersede` | Replace a phial with new text. |
-| `retract` | Mark a phial as no longer true, with a reason. |
+| `retract` | Mark a phial as no longer true, with a reason. In a shared pool, it asks the person first (7.3). |
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
-| `review` | List, apply or reject pending proposals. |
+| `review` | List, apply or reject pending proposals. Apply and reject ask the person first (7.3). |
 
 Each read records a receipt. `phial stats` (alias `phial vitality`) is a read-only report on use and
 health. It shows the most served phials, the active phials that agents never get (candidates to
@@ -383,6 +383,70 @@ Clean-up commands, all dry runs unless `--apply` is given:
   an error. Any other error, Ctrl-C, or a selection of zero proposals stops it with an error.
 - Applying a retract retracts the phial and marks the proposal in one transaction. A proposal
   is only marked when it is still pending, so two reviews of one proposal cannot both win.
+
+### 7.3 Confirmation through elicitation
+
+A proposal waits for a person. Before this gate, only the agent's instructions stopped an agent
+from applying or rejecting one alone. Now the MCP server asks the person directly with a form
+(MCP elicitation, form mode) for two calls:
+
+- `review` with `id` and `action` `apply` or `reject`.
+- `retract` of an active phial in a shared pool. Every member of the pool loses that phial from
+  recall, and phial has no undo for a retract. A retract in the user's own store has no form,
+  because the instructions tell the agent to retract facts that stopped being true.
+
+The form shows the action that the agent asked for, the proposal or phial, its subject, its pool,
+the diff or text, who proposed or wrote it, and why. Its schema is flat:
+
+| Field | Type | Values |
+|---|---|---|
+| `decision` (required) | string enum | `review`: `apply`, `reject`, `skip`. `retract`: `retract`, `keep`. |
+| `note` | string | Optional. The tool result gives it back to the agent. phial does not store it. |
+
+phial does what the person chose, not what the agent asked for. `skip`, `keep`, decline and
+cancel change nothing, and the tool result says so. The form has no default choice.
+
+The handlers use the multi round-trip pattern (SEP-2322). The first call returns an
+input-required result with the form and a request state (`review <id>` or `retract <id>`). The
+client calls the tool again with the answer. An answer with a different request state, or with a
+decision that is not in the enum, changes nothing.
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant C as MCP client
+  participant U as Person
+  participant S as phial
+  A->>C: review(id, action=apply)
+  C->>S: tools/call review
+  S-->>C: input required: form, requestState "review pr_x"
+  C->>U: form: proposal, diff, decision
+  U-->>C: accept {decision: reject}, decline or cancel
+  C->>S: tools/call review + inputResponses + requestState
+  alt accept with apply or reject
+    S->>S: Resolve(id, the person's choice)
+    S-->>C: "The user chose reject, not apply. Rejected pr_x."
+  else skip, decline or cancel
+    S-->>C: "Nothing changed: pr_x is still pending."
+  end
+  C-->>A: tool result
+```
+
+On protocol 2026-07-28 the client does the round trip. On 2025-11-25 the SDK's server middleware
+sends `elicitation/create` itself and calls the handler again, so one handler serves both.
+
+`canElicitForm` in `internal/mcpserver/confirm.go` is the one place that decides. When the client
+declares no form elicitation (no `elicitation` capability, or `url` mode only), the calls keep
+the old behaviour and do what the agent asked. A stateless HTTP handler cannot send a request to a
+2025-11-25 client and does not know its capabilities, so such a client also gets the old behaviour.
+
+Limits:
+
+- The gate is stronger than instructions, but it does not prove that a person answered. A client
+  can answer forms without a person, for example with a Claude Code `Elicitation` hook.
+- The client builds the retry. A client that sends a forged answer with the correct request state
+  passes the gate. The request state binds an answer to its call. It is not a signature.
+- The CLI commands and the web UI are not gated. A person runs them.
 
 ## 8. Write path: sessions
 
