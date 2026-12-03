@@ -20,7 +20,9 @@ import (
 // Version is set by the build.
 var Version = "dev"
 
-// Instructions go into the agent's system prompt at initialize.
+// Instructions go into the agent's system prompt. The server sends them in
+// the result of initialize (2025-11-25 and older) or of server/discover
+// (2026-07-28).
 const Instructions = `phial is the user's long-term memory. Each memory is one record, a phial, with an ID (ph_...), a kind, dotted paths, and a subject: profile (who the user is), areas/<project>, topics/<domain> (cross-project preferences and knowledge), people/<name>. Some subjects are shared pools that other people also write to; those phials carry "(shared: <pool>)" and "by <who>".
 
 Read:
@@ -41,7 +43,7 @@ Write:
 func New(v *tenant.View) *mcp.Server {
 	s := mcp.NewServer(
 		&mcp.Implementation{Name: "phial", Version: Version},
-		&mcp.ServerOptions{Instructions: Instructions},
+		&mcp.ServerOptions{Instructions: Instructions, SetCacheable: private},
 	)
 	h := &handlers{v: v}
 	mcp.AddTool(s, &mcp.Tool{Name: "get_context", Description: "Session-start bundle: the profile, the top phials of this project's area, and the index of every subject. Call it first, with gitRemote and path."}, logged("get_context", h.getContext))
@@ -57,9 +59,32 @@ func New(v *tenant.View) *mcp.Server {
 	return s
 }
 
-// HTTPHandler serves MCP over streamable HTTP. resolve turns a request into
-// the caller's view; one MCP server is kept per identity, because tool
-// handlers do not see the request.
+// private marks each cacheable result (server/discover and the list
+// results) as "private": only the caller's own client can cache it. Each
+// identity has its own server behind auth, so a shared cache must not keep
+// these results. The TTL stays 0, so a client fetches a list again when it
+// needs one.
+func private(_ context.Context, _ mcp.Request, c *mcp.Cacheable) {
+	c.CacheScope = "private"
+}
+
+// HTTPHandler serves MCP over streamable HTTP in stateless mode. Each POST
+// is one complete exchange: the SDK opens a temporary session for the
+// request and closes it when the response ends. There is no Mcp-Session-Id
+// and no standalone SSE stream, so GET and DELETE get 405.
+//
+// The SDK accepts protocol revision 2026-07-28 (server/discover and
+// per-request _meta) only in stateless mode. A client at 2025-11-25 or
+// older still works: it sends initialize, gets the result, and then sends
+// each request with its version header. Its GET for the standalone stream
+// gets 405, which the transport spec permits. The client then continues
+// without that stream. Thus no idle stream exists that a proxy or client
+// can cut, and phial does not ping sessions to keep a stream busy.
+//
+// resolve turns a request into the caller's view. One MCP server is kept
+// per identity, because tool handlers do not see the request. The cache
+// also saves work: a new server costs about 0.9 ms and 0.7 MB (BenchmarkNew
+// on an Apple M4), and the SDK asks for a server on each request.
 //
 // The SDK's DNS-rebinding guard stays on only when there is no auth: it is
 // then the one thing that stops a rebinding web page from reaching a
@@ -79,9 +104,8 @@ func HTTPHandler(resolve func(*http.Request) (*tenant.View, error), authed bool)
 		}
 		s := New(v)
 		servers[v.Identity] = s
-		go keepAlive(context.Background(), s, keepAliveEvery)
 		return s
-	}, &mcp.StreamableHTTPOptions{DisableLocalhostProtection: authed})
+	}, &mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: authed})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := resolve(r); err != nil {
 			status := http.StatusInternalServerError
@@ -431,32 +455,4 @@ func (h *handlers) review(ctx context.Context, _ *mcp.CallToolRequest, a reviewA
 		return text("Rejected " + a.ID + "."), nil, nil
 	}
 	return fail(errors.New("action must be apply or reject"))
-}
-
-// keepAliveEvery is how often each live session gets a ping. A session's
-// standalone SSE stream carries nothing between notifications, and an idle
-// stream is cut by proxies and clients: Claude Code dropped phial's stream
-// after 720 s on 2026-11-01 and gave up after three drops.
-const keepAliveEvery = 30 * time.Second
-
-// keepAlive pings every session of s on a timer until ctx ends. A ping is a
-// server-to-client request, so it travels the SSE stream and keeps it busy.
-// A session with no open stream times out quietly.
-func keepAlive(ctx context.Context, s *mcp.Server, every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			for ss := range s.Sessions() {
-				go func(ss *mcp.ServerSession) {
-					pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					defer cancel()
-					_ = ss.Ping(pctx, nil)
-				}(ss)
-			}
-		}
-	}
 }
