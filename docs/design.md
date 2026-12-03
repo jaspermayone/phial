@@ -249,7 +249,7 @@ The server exposes MCP and HTTP. The MCP tools:
 | `confirm` | Record that a phial is still true. Sets `confirmed_at`, which resets its age for ranking. |
 | `review` | List, apply or reject pending proposals. |
 
-The server also serves three skills with the longer procedures (section 7.3).
+The server also serves three skills with the longer procedures (section 7.4).
 
 Each read records a receipt. `phial stats` (alias `phial vitality`) is a read-only report on use and
 health. It shows the most served phials, the active phials that agents never get (candidates to
