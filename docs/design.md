@@ -370,7 +370,7 @@ Clean-up commands, all dry runs unless `--apply` is given:
 - `phial dedupe [--subject S]` judges each pair of phials in a subject that share half their
   words. For a duplicate it files a retract proposal for the phial that adds nothing. It keeps a
   phial recorded on purpose over an extracted one, then the longer text. A phial longer than 1,500
-  bytes is never paired with a shorter one, so it never absorbs the focused phials it contains;
+  characters is never paired with a shorter one, so it never absorbs the focused phials it contains;
   two long phials are still paired. It lists conflicts and
   phials longer than 1,500 characters (split candidates) for a person and changes nothing for
   them. Shared pools, and phials that already have a pending proposal, are left alone. A failed
