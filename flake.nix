@@ -26,7 +26,7 @@
             pname = "phial";
             inherit version;
             src = ./.;
-            vendorHash = "sha256-5bWni1buB1xh/UDLVz7i/mGG9GuU1wTkVlSGpVLVMKI=";
+            vendorHash = "sha256-1b8yurX1z39teff9nlS/OePP/HlxdMmNIZgubUmUfts=";
             subPackages = [
               "cmd/phial"
               "cmd/phial-client"
