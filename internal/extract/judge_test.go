@@ -461,3 +461,19 @@ func TestDedupeNeverKeepsALongPhial(t *testing.T) {
 		t.Fatal("the focused phial was retracted")
 	}
 }
+
+func TestDedupePairsTwoLongPhials(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	body := strings.Repeat("Host notes about the alastor deploy, Traefik and the VMs. ", 30)
+	seed(t, v, "imported", "MentorDb host notes. "+body)
+	seed(t, v, "imported", "MentorDb host notes, copy. "+body)
+	f := &fakeLLM{pairs: map[int]string{0: PairDuplicate}}
+	res, err := Dedupe(ctx, f, v, DedupeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pairs != 1 || res.Duplicates != 1 || res.Long != 2 {
+		t.Fatalf("result = %+v; two long copies were not paired", res)
+	}
+}
