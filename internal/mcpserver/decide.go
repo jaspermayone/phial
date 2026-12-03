@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -164,6 +165,21 @@ func proposalLines(b *strings.Builder, p store.Proposal) {
 	default:
 		fmt.Fprintf(b, "    + %s\n", clip(p.Text, maxMessageText))
 	}
+	if p.Action == "supersede" && p.Target != nil {
+		if p.Kind != p.Target.Kind {
+			fmt.Fprintf(b, "    kind: %s -> %s\n", p.Target.Kind, p.Kind)
+		}
+		if !slices.Equal(p.Paths, p.Target.Paths) {
+			fmt.Fprintf(b, "    paths: %s -> %s\n", pathList(p.Target.Paths), pathList(p.Paths))
+		}
+	}
+}
+
+func pathList(ps []string) string {
+	if len(ps) == 0 {
+		return "(none)"
+	}
+	return strings.Join(ps, ", ")
 }
 
 // poolChange files a proposal for a retract or a supersede of a phial in a
@@ -195,6 +211,7 @@ func (h *handlers) poolChange(ctx context.Context, req *mcp.CallToolRequest, id 
 	}
 	prop.TargetID = id
 	prop.ProposedBy = h.v.Identity
+	prop.Source = store.SourceMCP
 	p, err := h.v.Propose(ctx, prop)
 	if err != nil {
 		return failResult(err), true

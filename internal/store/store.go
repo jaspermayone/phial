@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver; built with FTS5
 
@@ -629,6 +630,12 @@ type SupersedeInput struct {
 
 // Supersede replaces an active phial with a new one and returns the new one.
 func (s *Store) Supersede(ctx context.Context, in SupersedeInput) (*Phial, error) {
+	return s.supersede(ctx, in, nil)
+}
+
+// supersede supersedes in.ID; also, when set, runs in the same transaction,
+// so a proposal is marked applied together with the supersede or not at all.
+func (s *Store) supersede(ctx context.Context, in SupersedeInput, also func(*sql.Tx, time.Time) error) (*Phial, error) {
 	old, err := s.Get(ctx, in.ID)
 	if err != nil {
 		return nil, err
@@ -690,6 +697,11 @@ func (s *Store) Supersede(ctx context.Context, in SupersedeInput) (*Phial, error
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return nil, fmt.Errorf("%s: %w", old.ID, ErrNotActive)
+	}
+	if also != nil {
+		if err := also(tx, now); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1552,7 +1564,28 @@ type Proposal struct {
 	ResolvedAt time.Time `json:"resolved_at,omitzero"`
 	ResolvedBy string    `json:"resolved_by,omitempty"`
 	Pool       string    `json:"pool,omitempty"`
+	// Source is where the proposal came from: "" for extraction and dedupe,
+	// SourceMCP for an agent's change to a shared pool.
+	Source string `json:"source,omitempty"`
 }
+
+// SourceMCP marks a proposal that an agent filed through MCP.
+const SourceMCP = "mcp"
+
+// Limits on proposals.
+const (
+	// MaxProposalText is the longest text or reason a proposal can carry,
+	// in characters. Apply writes them, and a person must be able to read
+	// all of it before Apply.
+	MaxProposalText = 2000
+	// MaxPendingMCP is how many pending MCP proposals one proposer can have
+	// in one store. It stops an agent from flooding a pool's review queue.
+	MaxPendingMCP = 20
+)
+
+// SystemProposal reports whether p came from extraction or dedupe, not
+// from an agent.
+func (p *Proposal) SystemProposal() bool { return p.Source == "" }
 
 // RetractKeeps returns the phial a retract proposal keeps, from its text
 // "Repeats ph_x: ...", or "".
@@ -1583,6 +1616,20 @@ func (s *Store) Propose(ctx context.Context, p Proposal) (*Proposal, error) {
 	if text == "" || text == target.Text {
 		return nil, fmt.Errorf("%w: proposal text is empty or unchanged", ErrInvalid)
 	}
+	switch p.Source {
+	case "", SourceMCP:
+	default:
+		return nil, fmt.Errorf("%w: proposal source %q", ErrInvalid, p.Source)
+	}
+	// A dedupe retract quotes the phial it keeps, which can be long, and
+	// Apply does not write that text. Every text that Apply writes, and
+	// every reason, has the limit.
+	if (p.Action != "retract" || p.Source == SourceMCP) && utf8.RuneCountInString(text) > MaxProposalText {
+		return nil, fmt.Errorf("%w: proposal text is longer than %d characters", ErrInvalid, MaxProposalText)
+	}
+	if utf8.RuneCountInString(p.Reason) > MaxProposalText {
+		return nil, fmt.Errorf("%w: proposal reason is longer than %d characters", ErrInvalid, MaxProposalText)
+	}
 	switch p.Action {
 	case "":
 		p.Action = "supersede"
@@ -1597,6 +1644,9 @@ func (s *Store) Propose(ctx context.Context, p Proposal) (*Proposal, error) {
 	if p.Kind == "" {
 		p.Kind = target.Kind
 	}
+	if !oneOf(p.Kind, Kinds) {
+		return nil, fmt.Errorf("%w: kind %q must be one of %s", ErrInvalid, p.Kind, strings.Join(Kinds, ", "))
+	}
 	paths, err := checkPaths(p.Paths)
 	if err != nil {
 		return nil, err
@@ -1606,7 +1656,7 @@ func (s *Store) Propose(ctx context.Context, p Proposal) (*Proposal, error) {
 	}
 	pj, _ := json.Marshal(nonNil(paths))
 	var dup string
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM proposals WHERE target_id=? AND text=? AND state='pending'`, target.ID, text).Scan(&dup); err == nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM proposals WHERE target_id=? AND action=? AND text=? AND state='pending'`, target.ID, p.Action, text).Scan(&dup); err == nil {
 		return s.GetProposal(ctx, dup)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1614,10 +1664,19 @@ func (s *Store) Propose(ctx context.Context, p Proposal) (*Proposal, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if p.Source == SourceMCP {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM proposals WHERE state='pending' AND source=? AND proposed_by=?`, SourceMCP, p.ProposedBy).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n >= MaxPendingMCP {
+			return nil, fmt.Errorf("%w: %s already has %d pending proposals here; the user must apply or reject some first", ErrInvalid, p.ProposedBy, n)
+		}
+	}
 	now := s.Now()
 	id := "pr_" + newID()[3:]
-	if _, err := tx.Exec(`INSERT INTO proposals (id, action, target_id, subject, kind, text, paths, reason, session_id, proposed_by, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, p.Action, target.ID, target.Subject, p.Kind, text, string(pj), p.Reason, p.SessionID, p.ProposedBy, ts(now)); err != nil {
+	if _, err := tx.Exec(`INSERT INTO proposals (id, action, target_id, subject, kind, text, paths, reason, session_id, proposed_by, created_at, source)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, p.Action, target.ID, target.Subject, p.Kind, text, string(pj), p.Reason, p.SessionID, p.ProposedBy, ts(now), p.Source); err != nil {
 		return nil, err
 	}
 	if err := logTx(tx, now, Entry{Actor: p.ProposedBy, Action: "propose", PhialID: target.ID, Subject: target.Subject, TextBefore: target.Text, TextAfter: text, Note: p.Reason}); err != nil {
@@ -1629,12 +1688,12 @@ func (s *Store) Propose(ctx context.Context, p Proposal) (*Proposal, error) {
 	return s.GetProposal(ctx, id)
 }
 
-const proposalCols = `id, action, target_id, subject, kind, text, paths, reason, session_id, proposed_by, state, created_at, resolved_at, resolved_by`
+const proposalCols = `id, action, target_id, subject, kind, text, paths, reason, session_id, proposed_by, state, created_at, resolved_at, resolved_by, source`
 
 func scanProposal(r scanner) (*Proposal, error) {
 	var p Proposal
 	var paths, created, resolved string
-	if err := r.Scan(&p.ID, &p.Action, &p.TargetID, &p.Subject, &p.Kind, &p.Text, &paths, &p.Reason, &p.SessionID, &p.ProposedBy, &p.State, &created, &resolved, &p.ResolvedBy); err != nil {
+	if err := r.Scan(&p.ID, &p.Action, &p.TargetID, &p.Subject, &p.Kind, &p.Text, &paths, &p.Reason, &p.SessionID, &p.ProposedBy, &p.State, &created, &resolved, &p.ResolvedBy, &p.Source); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(paths), &p.Paths)
@@ -1709,7 +1768,9 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 	if apply && p.Action == "retract" {
 		// A retract keeps another phial ("Repeats ph_x: ..."). If that one is
 		// gone, retracting this one would lose the fact.
-		if keep := RetractKeeps(p.Text); keep != "" {
+		// Only a dedupe retract names a kept phial. An agent's retract text
+		// is its reason, so it is never parsed.
+		if keep := RetractKeeps(p.Text); keep != "" && p.SystemProposal() {
 			k, err := s.Get(ctx, keep)
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				return nil, err
@@ -1723,16 +1784,19 @@ func (s *Store) Resolve(ctx context.Context, id string, apply bool, actor string
 			return mark(tx, now, "applied")
 		})
 	}
+	if apply {
+		// An agent's supersede is authored, not extracted.
+		origin, source := "extracted", ""
+		if !p.SystemProposal() {
+			origin, source = "authored", p.Source
+		}
+		// The supersede and the proposal's state commit together.
+		return s.supersede(ctx, SupersedeInput{ID: p.TargetID, Text: p.Text, Kind: p.Kind, Paths: p.Paths, Origin: origin,
+			Actor: actor, Note: "applied proposal " + id, Provenance: Provenance{SessionID: p.SessionID, Source: source}},
+			func(tx *sql.Tx, now time.Time) error { return mark(tx, now, "applied") })
+	}
 	state := "rejected"
 	var np *Phial
-	if apply {
-		np, err = s.Supersede(ctx, SupersedeInput{ID: p.TargetID, Text: p.Text, Kind: p.Kind, Paths: p.Paths, Origin: "extracted",
-			Actor: actor, Note: "applied proposal " + id, Provenance: Provenance{SessionID: p.SessionID}})
-		if err != nil {
-			return nil, err
-		}
-		state = "applied"
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
