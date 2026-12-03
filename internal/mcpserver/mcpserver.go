@@ -46,18 +46,49 @@ func New(v *tenant.View) *mcp.Server {
 		&mcp.ServerOptions{Instructions: Instructions, SetCacheable: private},
 	)
 	h := &handlers{v: v}
-	mcp.AddTool(s, &mcp.Tool{Name: "get_context", Description: "Session-start bundle: the profile, the top phials of this project's area, and the index of every subject. Call it first, with gitRemote and path."}, logged("get_context", h.getContext))
-	mcp.AddTool(s, &mcp.Tool{Name: "recall", Description: "Search phials. Returns ranked phials with IDs and labels. Use a few specific words; add filters to narrow."}, logged("recall", h.recall))
-	mcp.AddTool(s, &mcp.Tool{Name: "outline", Description: "The path tree of a subject: depth 1 lists top-level paths, 2 adds full paths, 3 adds the top phials of each path."}, logged("outline", h.outline))
-	mcp.AddTool(s, &mcp.Tool{Name: "read", Description: "One subject's active phials as markdown, grouped by path. Accepts the same paths as lard's memory_read."}, logged("read", h.read))
-	mcp.AddTool(s, &mcp.Tool{Name: "remember", Description: "Store one durable statement as a new phial. If an active phial in the subject has the same text, it is confirmed instead."}, logged("remember", h.remember))
-	mcp.AddTool(s, &mcp.Tool{Name: "supersede", Description: "Replace an active phial with new text. The old phial is kept as history."}, logged("supersede", h.supersede))
-	mcp.AddTool(s, &mcp.Tool{Name: "retract", Description: "Mark an active phial as no longer true, with a reason. It is kept as history."}, logged("retract", h.retract))
-	mcp.AddTool(s, &mcp.Tool{Name: "confirm", Description: "Record that you checked an active phial and it is still true. This resets its age for ranking."}, logged("confirm", h.confirm))
-	mcp.AddTool(s, &mcp.Tool{Name: "changes", Description: "Who changed what and when: the ledger for a phial, a subject, or everything, newest first, with word diffs."}, logged("changes", h.changes))
-	mcp.AddTool(s, &mcp.Tool{Name: "review", Description: "Proposed changes from extraction that wait for a person. List them, or apply or reject one by id."}, logged("review", h.review))
+	mcp.AddTool(s, &mcp.Tool{Name: "get_context", Annotations: readOnly("Get session context"), Description: "Session-start bundle: the profile, the top phials of this project's area, and the index of every subject. Call it first, with gitRemote and path."}, logged("get_context", h.getContext))
+	mcp.AddTool(s, &mcp.Tool{Name: "recall", Annotations: readOnly("Search phials"), Description: "Search phials. Returns ranked phials with IDs and labels. Use a few specific words; add filters to narrow."}, logged("recall", h.recall))
+	mcp.AddTool(s, &mcp.Tool{Name: "outline", Annotations: readOnly("Show subject outline"), Description: "The path tree of a subject: depth 1 lists top-level paths, 2 adds full paths, 3 adds the top phials of each path."}, logged("outline", h.outline))
+	mcp.AddTool(s, &mcp.Tool{Name: "read", Annotations: readOnly("Read a subject"), Description: "One subject's active phials as markdown, grouped by path. Accepts the same paths as lard's memory_read."}, logged("read", h.read))
+	mcp.AddTool(s, &mcp.Tool{Name: "remember", Annotations: additive("Remember a phial"), Description: "Store one durable statement as a new phial. If an active phial in the subject has the same text, it is confirmed instead."}, logged("remember", h.remember))
+	mcp.AddTool(s, &mcp.Tool{Name: "supersede", Annotations: changing("Supersede a phial"), Description: "Replace an active phial with new text. The old phial is kept as history."}, logged("supersede", h.supersede))
+	mcp.AddTool(s, &mcp.Tool{Name: "retract", Annotations: changing("Retract a phial"), Description: "Mark an active phial as no longer true, with a reason. It is kept as history."}, logged("retract", h.retract))
+	mcp.AddTool(s, &mcp.Tool{Name: "confirm", Annotations: additive("Confirm a phial"), Description: "Record that you checked an active phial and it is still true. This resets its age for ranking."}, logged("confirm", h.confirm))
+	mcp.AddTool(s, &mcp.Tool{Name: "changes", Annotations: readOnly("Show change ledger"), Description: "Who changed what and when: the ledger for a phial, a subject, or everything, newest first, with word diffs."}, logged("changes", h.changes))
+	mcp.AddTool(s, &mcp.Tool{Name: "review", Annotations: changing("Review proposals"), Description: "Proposed changes from extraction that wait for a person. List them, or apply or reject one by id."}, logged("review", h.review))
 	return s
 }
+
+// Tool annotations are hints for clients. phial talks only to its own store,
+// so OpenWorldHint is false for every tool.
+
+// readOnly marks a tool that does not change any phial. get_context, recall,
+// outline and read also write access receipts. A receipt only records that a
+// phial was served, for the usage report; ranking does not read it. It never
+// changes the text, the status or the ledger of a phial. So these tools count as read-only, and a client can run
+// them without a prompt. changes writes no receipts.
+func readOnly(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: ptr(false)}
+}
+
+// additive marks a tool that adds or refreshes a phial and removes nothing.
+// remember and confirm are not idempotent: a second identical call leaves the
+// same text, status and active set, but it refreshes the confirmed time,
+// which ranking uses, and adds a ledger row.
+func additive(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{Title: title, DestructiveHint: ptr(false), OpenWorldHint: ptr(false)}
+}
+
+// changing marks a tool that changes which phials are active: supersede,
+// retract and review (apply or reject can retract or replace a phial). The
+// old text stays in the ledger, but no tool makes it active again, so these
+// tools are destructive. A second call does not give the same result, so they
+// are not idempotent.
+func changing(title string) *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{Title: title, DestructiveHint: ptr(true), OpenWorldHint: ptr(false)}
+}
+
+func ptr[T any](v T) *T { return &v }
 
 // private marks each cacheable result (server/discover and the list
 // results) as "private": only the caller's own client can cache it. Each
