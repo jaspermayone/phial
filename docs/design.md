@@ -375,6 +375,14 @@ Clean-up commands, all dry runs unless `--apply` is given:
   phials longer than 1,500 characters (split candidates) for a person and changes nothing for
   them. Shared pools, and phials that already have a pending proposal, are left alone. A failed
   judge call skips its batch and the pass goes on; the command fails when every call failed.
+- `phial review-bulk --by NAME --do apply|reject` resolves every pending proposal from one
+  proposer, such as `dedupe`, so a reviewed run needs no click per proposal. `--action` keeps
+  only supersedes or only retracts. `--match RE` keeps, and `--exclude RE` skips, proposals whose
+  reason matches. Shared pools are left alone. A resolve refused for its proposal, such as a
+  retract whose kept phial is gone, is logged and the pass goes on; the command then exits with
+  an error. Any other error, Ctrl-C, or a selection of zero proposals stops it with an error.
+- Applying a retract retracts the phial and marks the proposal in one transaction. A proposal
+  is only marked when it is still pending, so two reviews of one proposal cannot both win.
 
 ## 8. Write path: sessions
 

@@ -530,3 +530,29 @@ func TestRetractRefusedWhenKeeperGone(t *testing.T) {
 		t.Fatal("RetractKeeps")
 	}
 }
+
+// A resolved proposal cannot be resolved again, and a retract and its
+// proposal's state commit together.
+func TestResolveRetractOnce(t *testing.T) {
+	ctx := context.Background()
+	s, _ := open(t)
+	a, _, _ := s.Remember(ctx, RememberInput{Subject: "areas/x", Kind: "fact", Text: "x deploys to alastor"})
+	b, _, _ := s.Remember(ctx, RememberInput{Subject: "areas/x", Kind: "fact", Text: "x is on alastor"})
+	p, err := s.Propose(ctx, Proposal{Action: "retract", TargetID: b.ID, Text: "Repeats " + a.ID + ": " + a.Text, Reason: "duplicate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Resolve(ctx, p.ID, true, "jsp"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.GetProposal(ctx, p.ID)
+	if got.State != "applied" {
+		t.Fatalf("state %s", got.State)
+	}
+	if bb, _ := s.Get(ctx, b.ID); bb.Status != StatusRetracted {
+		t.Fatalf("status %s", bb.Status)
+	}
+	if _, err := s.Resolve(ctx, p.ID, false, "jsp"); err == nil {
+		t.Fatal("resolved an applied proposal again")
+	}
+}
