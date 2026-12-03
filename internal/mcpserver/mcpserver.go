@@ -64,16 +64,17 @@ func New(v *tenant.View) *mcp.Server {
 
 // readOnly marks a tool that does not change any phial. get_context, recall,
 // outline and read also write access receipts. A receipt only records that a
-// phial was served, for ranking. It never changes the text, the status or the
-// ledger of a phial. So these tools count as read-only, and a client can run
+// phial was served, for the usage report; ranking does not read it. It never
+// changes the text, the status or the ledger of a phial. So these tools count as read-only, and a client can run
 // them without a prompt. changes writes no receipts.
 func readOnly(title string) *mcp.ToolAnnotations {
 	return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: ptr(false)}
 }
 
 // additive marks a tool that adds or refreshes a phial and removes nothing.
-// remember and confirm are idempotent: a second identical call confirms the
-// phial and leaves the same state.
+// remember and confirm are idempotent for the phial: a second identical call
+// leaves the same text, status and active set. It still refreshes the
+// confirmed time and adds a ledger row.
 func additive(title string) *mcp.ToolAnnotations {
 	return &mcp.ToolAnnotations{Title: title, DestructiveHint: ptr(false), IdempotentHint: true, OpenWorldHint: ptr(false)}
 }
