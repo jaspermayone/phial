@@ -184,11 +184,20 @@ func Dedupe(ctx context.Context, client LLM, v *tenant.View, o DedupeOptions) (D
 }
 
 // closePairs lists the pairs in one subject that share enough words for the
-// judge to look at.
+// judge to look at. A phial past LongAt is never paired: it contains many
+// focused phials, and keeping it while retracting them would leave recall
+// one long, often stale, text in place of several precise ones. Long
+// phials are listed to split instead.
 func closePairs(ps []store.Phial) []pair {
 	var out []pair
 	for i := range ps {
+		if len(ps[i].Text) > LongAt {
+			continue
+		}
 		for j := i + 1; j < len(ps); j++ {
+			if len(ps[j].Text) > LongAt {
+				continue
+			}
 			cov, cont := store.Compare(ps[i].Text, ps[j].Text)
 			if cov >= dedupePairAt || cont >= dedupePairAt {
 				out = append(out, pair{ps[i], ps[j]})

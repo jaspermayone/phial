@@ -443,3 +443,21 @@ type errLLM struct{}
 func (errLLM) Complete(context.Context, string, string, int) (string, error) {
 	return "", errors.New("401")
 }
+
+func TestDedupeNeverKeepsALongPhial(t *testing.T) {
+	ctx := context.Background()
+	v := view(t)
+	focused := seed(t, v, "extracted", "Traefik on alastor does not watch its config files; run docker restart store-traefik-1 after a change")
+	seed(t, v, "imported", "Traefik on alastor does not watch its config files; run docker restart store-traefik-1 after a change. "+strings.Repeat("Other host notes about the deploy and the VMs. ", 40))
+	f := &fakeLLM{pairs: map[int]string{0: PairBContains}}
+	res, err := Dedupe(ctx, f, v, DedupeOptions{Apply: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pairs != 0 || res.Duplicates != 0 || res.Long != 1 || f.calls["pairs"] != 0 {
+		t.Fatalf("result = %+v, judge calls %d; a long phial was paired", res, f.calls["pairs"])
+	}
+	if got, _ := v.Get(ctx, focused.ID); got.Status != store.StatusActive {
+		t.Fatal("the focused phial was retracted")
+	}
+}
