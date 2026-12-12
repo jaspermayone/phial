@@ -6,8 +6,9 @@ a store for each user and shared pools for teams, and serves them over MCP, HTTP
 UI. Every change is in a ledger, so a phial, a subject or a pool shows its changes over time as
 diffs.
 
-phial replaces [lard](https://tangled.org/dunkirk.sh/lard). Its record model comes from
-[entire-brain](https://github.com/entireio/entire-brain). See [docs/design.md](docs/design.md).
+phial is inspired by [lard](https://tangled.org/dunkirk.sh/lard) and
+[entire-brain](https://github.com/entireio/entire-brain). Its record model comes from entire-brain,
+and its transport and subject layout come from lard. See [docs/design.md](docs/design.md).
 
 ## Run it
 

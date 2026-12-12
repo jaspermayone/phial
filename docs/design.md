@@ -2,9 +2,9 @@
 
 Status: draft, 2026-10-31.
 
-phial is a memory server for coding agents and chat agents. It replaces lard. Each memory is one
-record, a **phial**. The server keeps phials for every machine and every agent, and it serves them
-over MCP (Model Context Protocol) and HTTP.
+phial is a memory server for coding agents and chat agents. It is inspired by lard and
+entire-brain. Each memory is one record, a **phial**. The server keeps phials for every machine and
+every agent, and it serves them over MCP (Model Context Protocol) and HTTP.
 
 The record model comes from [entire-brain](https://github.com/entireio/entire-brain). The transport
 and the subject layout come from [lard](https://tangled.org/dunkirk.sh/lard). Code checks come from
